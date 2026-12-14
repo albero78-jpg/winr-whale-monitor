@@ -619,3 +619,243 @@
       renderWallets();
       renderDiscovered();
       renderChart();
+      renderTransactions();
+    }
+
+    function renderWallets() {
+      const tbody = document.getElementById("walletsBody");
+      tbody.innerHTML = "";
+      (globalData.wallets || []).forEach(w => {
+        const tr = document.createElement("tr");
+        tr.innerHTML = `
+          <td><strong>${w.label}</strong></td>
+          <td><a class="mono" href="https://arbiscan.io/address/${w.address}" target="_blank" rel="noopener">${shortAddr(w.address)}</a></td>
+          <td>${fmtNum(w.live_balance_winr, 2)}</td>
+          <td>$${fmtNum(w.usd_value, 2)}</td>
+        `;
+        tbody.appendChild(tr);
+      });
+
+      const staking = globalData.staking_contracts || [];
+      const sec = document.getElementById("stakingSection");
+      const sBody = document.getElementById("stakingBody");
+      if (staking.length > 0) {
+        sec.style.display = "block";
+        sBody.innerHTML = "";
+        staking.forEach(s => {
+          const tr = document.createElement("tr");
+          tr.innerHTML = `
+            <td><a class="mono" href="https://arbiscan.io/address/${s.contract}" target="_blank" rel="noopener">${shortAddr(s.contract)}</a></td>
+            <td>${fmtNum(s.staked_winr, 2)}</td>
+            <td>$${fmtNum(s.usd_value, 2)}</td>
+          `;
+          sBody.appendChild(tr);
+        });
+      } else {
+        sec.style.display = "none";
+      }
+    }
+
+    function renderDiscovered() {
+      const tbody = document.getElementById("discoveredBody");
+      tbody.innerHTML = "";
+      const list = globalData.discovered_wallets || [];
+      if (list.length === 0) {
+        tbody.innerHTML = `<tr><td colspan="4" style="color: var(--muted);">Nessun trasferimento verso indirizzi esterni rilevato.</td></tr>`;
+        return;
+      }
+      list.forEach(d => {
+        const tr = document.createElement("tr");
+        tr.innerHTML = `
+          <td><a class="mono" href="https://arbiscan.io/address/${d.address}" target="_blank" rel="noopener">${shortAddr(d.address)}</a></td>
+          <td>${fmtNum(d.received_winr, 0)}</td>
+          <td>${fmtNum(d.live_balance_winr, 0)}</td>
+          <td><button class="btn btn-secondary btn-sm" onclick="openAddWalletModal('${d.address}')">Monitora</button></td>
+        `;
+        tbody.appendChild(tr);
+      });
+    }
+
+    function renderChart() {
+      const txs = globalData.transactions || [];
+      const labels = txs.map(t => t.date_utc.slice(0, 10));
+      const values = txs.map(t => t.cumulative_winr);
+
+      const ctx = document.getElementById("winrChart").getContext("2d");
+      if (chartInstance) chartInstance.destroy();
+
+      chartInstance = new Chart(ctx, {
+        type: "line",
+        data: {
+          labels,
+          datasets: [{
+            label: "WINR Accumulati",
+            data: values,
+            borderColor: "#3b82f6",
+            backgroundColor: "rgba(59, 130, 246, 0.14)",
+            borderWidth: 2,
+            fill: true,
+            pointRadius: txs.length > 150 ? 0 : 2.5,
+            tension: 0.15
+          }]
+        },
+        options: {
+          responsive: true,
+          maintainAspectRatio: false,
+          interaction: { mode: "index", intersect: false },
+          plugins: {
+            legend: { display: false },
+            tooltip: {
+              callbacks: {
+                afterLabel: function(context) {
+                  const tx = txs[context.dataIndex];
+                  if (!tx) return "";
+                  return tx.type + ": " + fmtNum(tx.amount_winr, 0) + " WINR (" + fmtPrice(tx.exec_price_usd) + ")";
+                }
+              }
+            }
+          },
+          scales: {
+            x: {
+              ticks: { color: "#9ca3af", maxTicksLimit: 10 },
+              grid: { color: "rgba(255,255,255,0.04)" }
+            },
+            y: {
+              ticks: {
+                color: "#9ca3af",
+                callback: v => Number(v).toLocaleString("it-IT")
+              },
+              grid: { color: "rgba(255,255,255,0.06)" }
+            }
+          }
+        }
+      });
+    }
+
+    function renderTransactions() {
+      const txs = [...(globalData.transactions || [])].reverse();
+      const typeFilter = document.getElementById("typeFilter").value;
+      const query = document.getElementById("searchFilter").value.trim().toLowerCase();
+
+      const filtered = txs.filter(t => {
+        if (typeFilter !== "ALL" && !t.type.includes(typeFilter)) return false;
+        if (query) {
+          const hay = (t.tx_hash + " " + t.from_raw + " " + t.to_raw + " " + t.from_label + " " + t.to_label).toLowerCase();
+          if (!hay.includes(query)) return false;
+        }
+        return true;
+      });
+
+      document.getElementById("txCount").textContent = filtered.length;
+      const tbody = document.getElementById("txBody");
+      tbody.innerHTML = "";
+
+      filtered.forEach(t => {
+        const fromText = t.from_label.startsWith("0x") ? shortAddr(t.from_label) : t.from_label;
+        const toText = t.to_label.startsWith("0x") ? shortAddr(t.to_label) : t.to_label;
+        const tr = document.createElement("tr");
+        tr.innerHTML = `
+          <td>${t.date_utc}</td>
+          <td><span class="badge ${getBadgeClass(t.type)}">${t.type}</span></td>
+          <td><strong>${fmtNum(t.amount_winr, 2)}</strong></td>
+          <td>${fmtPrice(t.exec_price_usd)}</td>
+          <td>$${fmtNum(t.usd_value, 2)}</td>
+          <td>${fromText} &rarr; ${toText}</td>
+          <td>${fmtNum(t.cumulative_winr, 0)}</td>
+          <td><a class="mono" href="https://arbiscan.io/tx/${t.tx_hash}" target="_blank" rel="noopener">${shortAddr(t.tx_hash)}</a></td>
+        `;
+        tbody.appendChild(tr);
+      });
+    }
+
+    function openTokenModal() {
+      document.getElementById("ghTokenInput").value = localStorage.getItem(TOKEN_STORAGE_KEY) || "";
+      document.getElementById("tokenModal").style.display = "flex";
+    }
+
+    function openAddWalletModal(prefillAddr = "") {
+      document.getElementById("newWalletAddr").value = prefillAddr;
+      document.getElementById("newWalletLabel").value = "";
+      document.getElementById("walletModal").style.display = "flex";
+    }
+
+    function closeModals() {
+      document.getElementById("tokenModal").style.display = "none";
+      document.getElementById("walletModal").style.display = "none";
+    }
+
+    function saveGhToken() {
+      const val = document.getElementById("ghTokenInput").value.trim();
+      if (!val) {
+        showBanner("Inserisci un token valido prima di salvare.", true);
+        return;
+      }
+      localStorage.setItem(TOKEN_STORAGE_KEY, val);
+      closeModals();
+      showBanner("Token GitHub salvato nel browser locale.");
+    }
+
+    function clearGhToken() {
+      localStorage.removeItem(TOKEN_STORAGE_KEY);
+      document.getElementById("ghTokenInput").value = "";
+      closeModals();
+      showBanner("Token GitHub rimosso dal browser.");
+    }
+
+    async function dispatchWorkflow(inputs = {}) {
+      const token = localStorage.getItem(TOKEN_STORAGE_KEY);
+      if (!token) {
+        openTokenModal();
+        showBanner("Configura prima il tuo token GitHub personale per avviare la sincronizzazione dalla pagina.", true);
+        return;
+      }
+
+      showBanner("Invio comando di sincronizzazione a GitHub Actions...");
+      try {
+        const url = `https://api.github.com/repos/${REPO_OWNER}/${REPO_NAME}/actions/workflows/${WORKFLOW_FILE}/dispatches`;
+        const resp = await fetch(url, {
+          method: "POST",
+          headers: {
+            "Accept": "application/vnd.github+json",
+            "Authorization": "Bearer " + token,
+            "Content-Type": "application/json"
+          },
+          body: JSON.stringify({
+            ref: "main",
+            inputs: inputs
+          })
+        });
+
+        if (resp.status === 204) {
+          showBanner("Sincronizzazione avviata su GitHub Actions. Ricarica la pagina tra 20-30 secondi per vedere i dati aggiornati.");
+        } else {
+          const errText = await resp.text();
+          throw new Error("HTTP " + resp.status + " - " + errText);
+        }
+      } catch (err) {
+        showBanner("Errore avvio GitHub Action: " + err.message, true);
+      }
+    }
+
+    function triggerSync() {
+      dispatchWorkflow({});
+    }
+
+    function submitNewWallet() {
+      const addr = document.getElementById("newWalletAddr").value.trim();
+      const label = document.getElementById("newWalletLabel").value.trim();
+      if (!addr.startsWith("0x") || addr.length !== 42) {
+        showBanner("Inserisci un indirizzo Arbitrum valido (42 caratteri che iniziano con 0x).", true);
+        return;
+      }
+      closeModals();
+      dispatchWorkflow({
+        add_wallet: addr,
+        add_wallet_label: label
+      });
+    }
+
+    loadDashboard();
+  </script>
+</body>
+</html>
