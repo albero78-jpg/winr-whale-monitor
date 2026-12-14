@@ -50,7 +50,8 @@ PARAMS = {
     "ARBITRUM_RPCS": [
         "https://arb1.arbitrum.io/rpc",
         "https://arbitrum-one-rpc.publicnode.com",
-        "https://arbitrum.llamarpc.com",
+        "https://arbitrum.drpc.org",
+        "https://1rpc.io/arb",
     ],
 
     # File di stato incrementale e output JSON per la dashboard
@@ -600,10 +601,13 @@ def inspect_tx_swap_flows(tx_hash: str, wallet_addr: str) -> Tuple[str, float, f
         for log in receipt.get("logs", []):
             topics = log.get("topics", [])
             if len(topics) >= 3 and topics[0].lower() == TRANSFER_TOPIC:
+                raw_data = log.get("data", "0x0")
+                if not raw_data or raw_data == "0x":
+                    continue
                 token_ctr = log.get("address", "").lower()
                 src = unpad_topic_address(topics[1])
                 dst = unpad_topic_address(topics[2])
-                raw_val = int(log.get("data", "0x0"), 16)
+                raw_val = int(raw_data, 16)
 
                 if token_ctr in STABLECOINS_ARBITRUM:
                     dec = STABLECOINS_ARBITRUM[token_ctr]
@@ -999,7 +1003,7 @@ def main() -> None:
                 # 2. Recupera prezzi storici in batch (50 timestamp per chiamata)
                 fetch_batch_historical_prices(state, timestamps_needed)
 
-                # 3. Ispeziona ricevute swap in parallelo (6 worker)
+                # 3. Ispeziona ricevute swap in parallelo (3 worker per evitare rate-limit RPC)
                 tx_tasks: Dict[str, str] = {}
                 for _, ev, _ in pending_events:
                     txh = ev["tx_hash"]
@@ -1012,7 +1016,7 @@ def main() -> None:
                 total_tx_tasks = len(tx_tasks)
                 log_msg("[INFO] Analisi ricevute DEX per " + str(total_tx_tasks) + " transazioni uniche...")
 
-                with ThreadPoolExecutor(max_workers=6) as executor:
+                with ThreadPoolExecutor(max_workers=3) as executor:
                     futures = [
                         executor.submit(inspect_tx_swap_flows, txh, ref_w)
                         for txh, ref_w in tx_tasks.items()
