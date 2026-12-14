@@ -37,19 +37,19 @@ PARAMS = {
     # Blocco Arbitrum di partenza alla prima scansione
     "START_BLOCK": 68000000,
 
-    # Opzionale: API key gratuita Etherscan/Arbiscan (se vuota usa Blockscout e Routescan)
+    # Opzionale: API key gratuita Etherscan/Arbiscan (se vuota usa Blockscout e RPC Arbitrum)
     "ETHERSCAN_API_KEY": "",
 
-    # Indexer storici gratuiti per Arbitrum One (nessuna chiave richiesta)
+    # Indexer storici compatibili Etherscan per Arbitrum One
     "INDEXER_APIS": [
         "https://arbitrum.blockscout.com/api",
-        "https://api.routescan.io/v2/network/mainnet/evm/42161/etherscan/api",
     ],
 
-    # RPC pubblici Arbitrum One per saldi live e ricevute transazioni
+    # RPC pubblici Arbitrum One per saldi live, log e ricevute transazioni
     "ARBITRUM_RPCS": [
-        "https://arbitrum-one-rpc.publicnode.com",
         "https://arb1.arbitrum.io/rpc",
+        "https://arbitrum-one-rpc.publicnode.com",
+        "https://arbitrum.llamarpc.com",
     ],
 
     # File di stato incrementale e output JSON per la dashboard
@@ -59,6 +59,15 @@ PARAMS = {
 # ==============================================================================
 
 TRANSFER_TOPIC = "0xddf252ad1be2c89b69c2b068fc378daa952ba7f163c4a11628f55a4df523b3ef"
+
+BROWSER_HEADERS = {
+    "User-Agent": (
+        "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
+        "AppleWebKit/537.36 (KHTML, like Gecko) "
+        "Chrome/124.0.0.0 Safari/537.36"
+    ),
+    "Accept": "application/json, text/plain, */*",
+}
 
 STABLECOINS_ARBITRUM = {
     "0xaf88d065e77c8cc2239327c5edb3a432268e5831": 6,   # USDC Native
@@ -79,6 +88,11 @@ def parse_int(val: Any, default: int = 0) -> int:
     if s.startswith("0x") or s.startswith("0X"):
         return int(s, 16)
     return int(s)
+
+
+def pad_topic_address(address: str) -> str:
+    clean = address.lower().replace("0x", "").zfill(64)
+    return "0x" + clean
 
 
 def unpad_topic_address(topic: str) -> str:
@@ -146,13 +160,13 @@ def rpc_call(method: str, params: list, retries: int = 3) -> Any:
                     "method": method,
                     "params": params,
                 }
-                resp = requests.post(rpc_url, json=payload, timeout=20)
+                resp = requests.post(rpc_url, json=payload, headers=BROWSER_HEADERS, timeout=25)
                 if resp.status_code != 200:
-                    last_err = "HTTP " + str(resp.status_code)
+                    last_err = "HTTP " + str(resp.status_code) + " da " + rpc_url
                     continue
                 data = resp.json()
                 if "error" in data and data["error"] is not None:
-                    last_err = str(data["error"])
+                    last_err = str(data["error"]) + " da " + rpc_url
                     continue
                 return data.get("result")
             except Exception as exc:
@@ -200,6 +214,97 @@ def get_erc20_balance(token_address: str, wallet_address: str, decimals: int = 1
     return raw_val / (10 ** decimals)
 
 
+def fetch_transfers_blockscout_v2(
+    token_address: str,
+    wallet_address: str,
+    start_block: int,
+    end_block: int,
+) -> List[Dict[str, Any]]:
+    """
+    Scarica i trasferimenti ERC-20 tramite API REST v2 di Blockscout Arbitrum.
+    Ritorna i risultati dal piu recente al piu vecchio, interrompendo appena scende sotto start_block.
+    """
+    base_url = (
+        "https://arbitrum.blockscout.com/api/v2/addresses/"
+        + wallet_address.lower()
+        + "/token-transfers"
+    )
+    query_params: Dict[str, Any] = {
+        "type": "ERC-20",
+        "token": token_address.lower(),
+    }
+
+    normalized: List[Dict[str, Any]] = []
+    tx_counter: Dict[str, int] = {}
+
+    while True:
+        resp = requests.get(base_url, params=query_params, headers=BROWSER_HEADERS, timeout=25)
+        if resp.status_code != 200:
+            raise RuntimeError("HTTP " + str(resp.status_code) + " da Blockscout v2")
+
+        data = resp.json()
+        items = data.get("items")
+        if not isinstance(items, list):
+            raise RuntimeError("Formato items non valido da Blockscout v2")
+
+        reached_older = False
+        for item in items:
+            blk = parse_int(item.get("block_number"), 0)
+            if blk < start_block:
+                reached_older = True
+                break
+            if blk > end_block:
+                continue
+
+            txh = str(item.get("tx_hash", "")).lower()
+            if not txh:
+                continue
+
+            raw_lidx = item.get("log_index")
+            if raw_lidx is not None and str(raw_lidx) != "":
+                lidx = parse_int(raw_lidx)
+            else:
+                lidx = tx_counter.get(txh, 0)
+                tx_counter[txh] = lidx + 1
+
+            ts_raw = item.get("timestamp", "")
+            ts = 0
+            if isinstance(ts_raw, str) and "T" in ts_raw:
+                ts = int(datetime.fromisoformat(ts_raw.replace("Z", "+00:00")).timestamp())
+            else:
+                ts = parse_int(ts_raw, 0)
+
+            from_obj = item.get("from") or {}
+            to_obj = item.get("to") or {}
+            total_obj = item.get("total") or {}
+
+            normalized.append(
+                {
+                    "tx_hash": txh,
+                    "log_index": lidx,
+                    "block_number": blk,
+                    "timestamp": ts,
+                    "from_addr": str(from_obj.get("hash", "")).lower(),
+                    "to_addr": str(to_obj.get("hash", "")).lower(),
+                    "raw_value": parse_int(total_obj.get("value"), 0),
+                }
+            )
+
+        next_page = data.get("next_page_params")
+        if reached_older or not next_page:
+            break
+
+        query_params = {
+            "type": "ERC-20",
+            "token": token_address.lower(),
+        }
+        query_params.update(next_page)
+        time.sleep(0.25)
+
+    normalized.reverse()
+    return normalized
+
+
 def fetch_transfers_from_indexer(
     base_url: str,
     token_address: str,
@@ -228,7 +333,7 @@ def fetch_transfers_from_indexer(
         if api_key:
             req_params["apikey"] = api_key
 
-        resp = requests.get(base_url, params=req_params, timeout=25)
+        resp = requests.get(base_url, params=req_params, headers=BROWSER_HEADERS, timeout=25)
         if resp.status_code != 200:
             raise RuntimeError("HTTP " + str(resp.status_code) + " da " + base_url)
 
@@ -276,33 +381,137 @@ def fetch_transfers_from_indexer(
     return normalized
 
 
+def fetch_transfers_rpc_logs(
+    token_address: str,
+    wallet_address: str,
+    start_block: int,
+    end_block: int,
+) -> List[Dict[str, Any]]:
+    """
+    Paracadute diretto su RPC Arbitrum (arb1.arbitrum.io) tramite eth_getLogs
+    filtrato per contratto WINR e indirizzo wallet.
+    """
+    padded_w = pad_topic_address(wallet_address)
+    topic_filters = [
+        [TRANSFER_TOPIC, None, padded_w],  # Entrate
+        [TRANSFER_TOPIC, padded_w, None],  # Uscite
+    ]
+
+    dedup: Dict[Tuple[str, int], Dict[str, Any]] = {}
+    rpc_candidates = ["https://arb1.arbitrum.io/rpc", "https://arbitrum.llamarpc.com"]
+
+    for topics in topic_filters:
+        current = start_block
+        chunk = 100000000  # 100M blocchi per richiesta su sequencer Arbitrum
+
+        while current <= end_block:
+            end = min(current + chunk - 1, end_block)
+            filter_obj = {
+                "address": token_address.lower(),
+                "fromBlock": hex(current),
+                "toBlock": hex(end),
+                "topics": topics,
+            }
+
+            logs = None
+            last_err = None
+            for rpc_url in rpc_candidates:
+                try:
+                    payload = {
+                        "jsonrpc": "2.0",
+                        "id": 1,
+                        "method": "eth_getLogs",
+                        "params": [filter_obj],
+                    }
+                    resp = requests.post(rpc_url, json=payload, headers=BROWSER_HEADERS, timeout=30)
+                    if resp.status_code == 200:
+                        res_json = resp.json()
+                        if "result" in res_json and isinstance(res_json["result"], list):
+                            logs = res_json["result"]
+                            break
+                        last_err = str(res_json.get("error"))
+                except Exception as exc:
+                    last_err = str(exc)
+
+            if logs is None:
+                if chunk > 1000000:
+                    chunk = max(1000000, chunk // 2)
+                    continue
+                raise RuntimeError("eth_getLogs RPC fallito: " + str(last_err))
+
+            for lg in logs:
+                lg_topics = lg.get("topics", [])
+                if len(lg_topics) < 3:
+                    continue
+                txh = lg["transactionHash"].lower()
+                lidx = parse_int(lg["logIndex"])
+                dedup[(txh, lidx)] = {
+                    "tx_hash": txh,
+                    "log_index": lidx,
+                    "block_number": parse_int(lg["blockNumber"]),
+                    "timestamp": parse_int(lg.get("blockTimestamp"), 0),
+                    "from_addr": unpad_topic_address(lg_topics[1]),
+                    "to_addr": unpad_topic_address(lg_topics[2]),
+                    "raw_value": parse_int(lg.get("data", "0x0")),
+                }
+
+            current = end + 1
+            time.sleep(0.15)
+
+    return sorted(dedup.values(), key=lambda x: (x["block_number"], x["log_index"]))
+
+
 def fetch_wallet_transfers(
     token_address: str,
     wallet_address: str,
     start_block: int,
     end_block: int,
 ) -> List[Dict[str, Any]]:
-    candidates: List[Tuple[str, str]] = []
-    api_key = str(PARAMS.get("ETHERSCAN_API_KEY", "")).strip()
+    api_key = (
+        os.environ.get("ETHERSCAN_API_KEY", "").strip()
+        or str(PARAMS.get("ETHERSCAN_API_KEY", "")).strip()
+    )
     if api_key:
-        candidates.append(("https://api.etherscan.io/v2/api?chainid=42161", api_key))
-
-    for url in PARAMS.get("INDEXER_APIS", []):
-        candidates.append((url, ""))
-
-    last_err = None
-    for idx_url, key in candidates:
         try:
             events = fetch_transfers_from_indexer(
-                idx_url, token_address, wallet_address, start_block, end_block, key
+                "https://api.etherscan.io/v2/api?chainid=42161",
+                token_address,
+                wallet_address,
+                start_block,
+                end_block,
+                api_key,
+            )
+            print("[OK] Scaricati " + str(len(events)) + " movimenti da Etherscan V2")
+            return events
+        except Exception as exc:
+            print("[WARN] Etherscan V2 fallito: " + str(exc))
+
+    # 1. Tentativo primario: Blockscout REST API v2
+    try:
+        events = fetch_transfers_blockscout_v2(
+            token_address, wallet_address, start_block, end_block
+        )
+        print("[OK] Scaricati " + str(len(events)) + " movimenti da Blockscout v2")
+        return events
+    except Exception as exc:
+        print("[WARN] Blockscout v2 non riuscito: " + str(exc))
+
+    # 2. Tentativo secondario: Indexer compatibili Etherscan con User-Agent browser
+    for idx_url in PARAMS.get("INDEXER_APIS", []):
+        try:
+            events = fetch_transfers_from_indexer(
+                idx_url, token_address, wallet_address, start_block, end_block, ""
             )
             print("[OK] Scaricati " + str(len(events)) + " movimenti da " + idx_url)
             return events
         except Exception as exc:
-            last_err = exc
             print("[WARN] Indexer " + idx_url + " fallito: " + str(exc))
 
-    raise RuntimeError("Nessun indexer disponibile: " + str(last_err))
+    # 3. Paracadute finale: eth_getLogs diretto sul sequencer Arbitrum
+    print("[INFO] Uso fallback diretto RPC eth_getLogs su Arbitrum...")
+    events = fetch_transfers_rpc_logs(token_address, wallet_address, start_block, end_block)
+    print("[OK] Scaricati " + str(len(events)) + " movimenti da RPC Arbitrum")
+    return events
 
 
 def get_historical_price_usd(timestamp: int) -> float:
@@ -310,7 +519,7 @@ def get_historical_price_usd(timestamp: int) -> float:
     coin_key = PARAMS["DEFILLAMA_CHAIN_PREFIX"] + ":" + PARAMS["TOKEN_ADDRESS"]
     url = "https://coins.llama.fi/prices/historical/" + str(ts_rounded) + "/" + coin_key
     try:
-        resp = requests.get(url, timeout=15)
+        resp = requests.get(url, headers=BROWSER_HEADERS, timeout=15)
         if resp.status_code == 200:
             coins = resp.json().get("coins", {})
             for k, v in coins.items():
@@ -387,7 +596,7 @@ def get_market_data() -> Dict[str, Any]:
             + "?localization=false&tickers=false&market_data=true"
             + "&community_data=false&developer_data=false&sparkline=false"
         )
-        resp = requests.get(cg_url, timeout=15)
+        resp = requests.get(cg_url, headers=BROWSER_HEADERS, timeout=15)
         if resp.status_code == 200:
             md = resp.json().get("market_data", {})
             p_usd = md.get("current_price", {}).get("usd")
@@ -409,7 +618,7 @@ def get_market_data() -> Dict[str, Any]:
         try:
             coin_key = PARAMS["DEFILLAMA_CHAIN_PREFIX"] + ":" + PARAMS["TOKEN_ADDRESS"]
             dl_url = "https://coins.llama.fi/prices/current/" + coin_key
-            resp = requests.get(dl_url, timeout=15)
+            resp = requests.get(dl_url, headers=BROWSER_HEADERS, timeout=15)
             if resp.status_code == 200:
                 coins = resp.json().get("coins", {})
                 for k, v in coins.items():
@@ -437,7 +646,6 @@ def build_dashboard_payload(
     active_wallets = state["wallets"]
     active_set = set(active_wallets.keys())
 
-    # Ordina tutte le transazioni cronologicamente
     all_txs = sorted(
         state["transactions"].values(),
         key=lambda x: (int(x["block_number"]), int(x["log_index"])),
@@ -616,7 +824,6 @@ def build_dashboard_payload(
         (total_accumulated_winr / circulating_supply) * 100.0 if circulating_supply > 0 else 0.0
     )
 
-    # Verifica saldi live anche per i wallet esterni candidati (top 10)
     discovered_wallets = []
     for cand_addr, sent_qty in sorted(
         external_eoa_recipients.items(), key=lambda x: x[1], reverse=True
