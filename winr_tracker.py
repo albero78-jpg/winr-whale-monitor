@@ -2,6 +2,7 @@ import os
 import sys
 import json
 import time
+from concurrent.futures import ThreadPoolExecutor, as_completed
 from datetime import datetime, timezone
 from typing import Dict, List, Tuple, Any
 import requests
@@ -79,6 +80,10 @@ STABLECOINS_ARBITRUM = {
 WETH_ARBITRUM = "0x82af49447d8a07e3bd95bd0d56f35241523fbab1"
 
 
+def log_msg(text: str) -> None:
+    print(text, flush=True)
+
+
 def parse_int(val: Any, default: int = 0) -> int:
     if val is None or val == "":
         return default
@@ -111,6 +116,7 @@ def load_state() -> Dict[str, Any]:
     state.setdefault("transactions", {})
     state.setdefault("address_meta", {})
     state.setdefault("block_cache", {})
+    state.setdefault("price_cache", {})
 
     # Assicura che i wallet definiti in PARAMS siano presenti
     for w in PARAMS["WATCHED_WALLETS"]:
@@ -160,7 +166,7 @@ def rpc_call(method: str, params: list, retries: int = 3) -> Any:
                     "method": method,
                     "params": params,
                 }
-                resp = requests.post(rpc_url, json=payload, headers=BROWSER_HEADERS, timeout=25)
+                resp = requests.post(rpc_url, json=payload, headers=BROWSER_HEADERS, timeout=15)
                 if resp.status_code != 200:
                     last_err = "HTTP " + str(resp.status_code) + " da " + rpc_url
                     continue
@@ -172,7 +178,7 @@ def rpc_call(method: str, params: list, retries: int = 3) -> Any:
             except Exception as exc:
                 last_err = str(exc)
                 continue
-        time.sleep(0.5 * (attempt + 1))
+        time.sleep(0.3 * (attempt + 1))
     raise RuntimeError("RPC call failed (" + method + "): " + str(last_err))
 
 
@@ -236,9 +242,11 @@ def fetch_transfers_blockscout_v2(
 
     normalized: List[Dict[str, Any]] = []
     tx_counter: Dict[str, int] = {}
+    page_num = 0
 
     while True:
-        resp = requests.get(base_url, params=query_params, headers=BROWSER_HEADERS, timeout=25)
+        page_num += 1
+        resp = requests.get(base_url, params=query_params, headers=BROWSER_HEADERS, timeout=20)
         if resp.status_code != 200:
             raise RuntimeError("HTTP " + str(resp.status_code) + " da Blockscout v2")
 
@@ -290,6 +298,7 @@ def fetch_transfers_blockscout_v2(
                 }
             )
 
+        log_msg("[INFO] Blockscout pagina " + str(page_num) + ": raccolti " + str(len(normalized)) + " movimenti...")
         next_page = data.get("next_page_params")
         if reached_older or not next_page:
             break
@@ -299,7 +308,7 @@ def fetch_transfers_blockscout_v2(
             "token": token_address.lower(),
         }
         query_params.update(next_page)
-        time.sleep(0.25)
+        time.sleep(0.15)
 
     normalized.reverse()
     return normalized
@@ -333,7 +342,7 @@ def fetch_transfers_from_indexer(
         if api_key:
             req_params["apikey"] = api_key
 
-        resp = requests.get(base_url, params=req_params, headers=BROWSER_HEADERS, timeout=25)
+        resp = requests.get(base_url, params=req_params, headers=BROWSER_HEADERS, timeout=20)
         if resp.status_code != 200:
             raise RuntimeError("HTTP " + str(resp.status_code) + " da " + base_url)
 
@@ -376,7 +385,7 @@ def fetch_transfers_from_indexer(
         if len(result) < offset:
             break
         page += 1
-        time.sleep(0.25)
+        time.sleep(0.2)
 
     return normalized
 
@@ -388,7 +397,7 @@ def fetch_transfers_rpc_logs(
     end_block: int,
 ) -> List[Dict[str, Any]]:
     """
-    Paracadute diretto su RPC Arbitrum (arb1.arbitrum.io) tramite eth_getLogs
+    Paracadute diretto su RPC Arbitrum tramite eth_getLogs
     filtrato per contratto WINR e indirizzo wallet.
     """
     padded_w = pad_topic_address(wallet_address)
@@ -398,11 +407,12 @@ def fetch_transfers_rpc_logs(
     ]
 
     dedup: Dict[Tuple[str, int], Dict[str, Any]] = {}
-    rpc_candidates = ["https://arb1.arbitrum.io/rpc", "https://arbitrum.llamarpc.com"]
+    rpc_candidates = ["https://arb1.arbitrum.io/rpc", "https://arbitrum-one-rpc.publicnode.com"]
 
-    for topics in topic_filters:
+    for idx_dir, topics in enumerate(topic_filters):
+        direction_name = "entrate" if idx_dir == 0 else "uscite"
         current = start_block
-        chunk = 100000000  # 100M blocchi per richiesta su sequencer Arbitrum
+        chunk = 15000000
 
         while current <= end_block:
             end = min(current + chunk - 1, end_block)
@@ -423,7 +433,7 @@ def fetch_transfers_rpc_logs(
                         "method": "eth_getLogs",
                         "params": [filter_obj],
                     }
-                    resp = requests.post(rpc_url, json=payload, headers=BROWSER_HEADERS, timeout=30)
+                    resp = requests.post(rpc_url, json=payload, headers=BROWSER_HEADERS, timeout=15)
                     if resp.status_code == 200:
                         res_json = resp.json()
                         if "result" in res_json and isinstance(res_json["result"], list):
@@ -435,9 +445,9 @@ def fetch_transfers_rpc_logs(
 
             if logs is None:
                 if chunk > 1000000:
-                    chunk = max(1000000, chunk // 2)
+                    chunk = max(1000000, chunk // 3)
                     continue
-                raise RuntimeError("eth_getLogs RPC fallito: " + str(last_err))
+                raise RuntimeError("eth_getLogs RPC fallito (" + direction_name + "): " + str(last_err))
 
             for lg in logs:
                 lg_topics = lg.get("topics", [])
@@ -456,7 +466,7 @@ def fetch_transfers_rpc_logs(
                 }
 
             current = end + 1
-            time.sleep(0.15)
+            time.sleep(0.1)
 
     return sorted(dedup.values(), key=lambda x: (x["block_number"], x["log_index"]))
 
@@ -481,20 +491,20 @@ def fetch_wallet_transfers(
                 end_block,
                 api_key,
             )
-            print("[OK] Scaricati " + str(len(events)) + " movimenti da Etherscan V2")
+            log_msg("[OK] Scaricati " + str(len(events)) + " movimenti da Etherscan V2")
             return events
         except Exception as exc:
-            print("[WARN] Etherscan V2 fallito: " + str(exc))
+            log_msg("[WARN] Etherscan V2 fallito: " + str(exc))
 
     # 1. Tentativo primario: Blockscout REST API v2
     try:
         events = fetch_transfers_blockscout_v2(
             token_address, wallet_address, start_block, end_block
         )
-        print("[OK] Scaricati " + str(len(events)) + " movimenti da Blockscout v2")
+        log_msg("[OK] Scaricati " + str(len(events)) + " movimenti totali da Blockscout v2")
         return events
     except Exception as exc:
-        print("[WARN] Blockscout v2 non riuscito: " + str(exc))
+        log_msg("[WARN] Blockscout v2 non riuscito: " + str(exc))
 
     # 2. Tentativo secondario: Indexer compatibili Etherscan con User-Agent browser
     for idx_url in PARAMS.get("INDEXER_APIS", []):
@@ -502,35 +512,76 @@ def fetch_wallet_transfers(
             events = fetch_transfers_from_indexer(
                 idx_url, token_address, wallet_address, start_block, end_block, ""
             )
-            print("[OK] Scaricati " + str(len(events)) + " movimenti da " + idx_url)
+            log_msg("[OK] Scaricati " + str(len(events)) + " movimenti da " + idx_url)
             return events
         except Exception as exc:
-            print("[WARN] Indexer " + idx_url + " fallito: " + str(exc))
+            log_msg("[WARN] Indexer " + idx_url + " fallito: " + str(exc))
 
     # 3. Paracadute finale: eth_getLogs diretto sul sequencer Arbitrum
-    print("[INFO] Uso fallback diretto RPC eth_getLogs su Arbitrum...")
+    log_msg("[INFO] Uso fallback diretto RPC eth_getLogs su Arbitrum...")
     events = fetch_transfers_rpc_logs(token_address, wallet_address, start_block, end_block)
-    print("[OK] Scaricati " + str(len(events)) + " movimenti da RPC Arbitrum")
+    log_msg("[OK] Scaricati " + str(len(events)) + " movimenti da RPC Arbitrum")
     return events
 
 
-def get_historical_price_usd(timestamp: int) -> float:
-    ts_rounded = (timestamp // 60) * 60
+def fetch_batch_historical_prices(state: Dict[str, Any], timestamps: List[int]) -> None:
+    """
+    Recupera i prezzi storici WINR in batch da DefiLlama (50 timestamp per richiesta)
+    e li salva nella cache dello stato.
+    """
+    missing = sorted(set((int(t) // 300) * 300 for t in timestamps if int(t) > 0 and str((int(t) // 300) * 300) not in state["price_cache"]))
+    if not missing:
+        return
+
     coin_key = PARAMS["DEFILLAMA_CHAIN_PREFIX"] + ":" + PARAMS["TOKEN_ADDRESS"]
-    url = "https://coins.llama.fi/prices/historical/" + str(ts_rounded) + "/" + coin_key
-    try:
-        resp = requests.get(url, headers=BROWSER_HEADERS, timeout=15)
-        if resp.status_code == 200:
-            coins = resp.json().get("coins", {})
-            for k, v in coins.items():
-                if k.lower() == coin_key.lower() and "price" in v:
-                    return float(v["price"])
-    except Exception as exc:
-        print("[WARN] Prezzo storico DefiLlama non disponibile: " + str(exc))
-    return 0.0
+    log_msg("[INFO] Recupero prezzi storici in batch per " + str(len(missing)) + " fasce orarie...")
+
+    chunk_size = 50
+    for i in range(0, len(missing), chunk_size):
+        batch = missing[i : i + chunk_size]
+        coins_param = json.dumps({coin_key: batch})
+        url = "https://coins.llama.fi/batchHistorical"
+        try:
+            resp = requests.get(
+                url,
+                params={"coins": coins_param, "searchWidth": 7200},
+                headers=BROWSER_HEADERS,
+                timeout=20,
+            )
+            if resp.status_code == 200:
+                coins_data = resp.json().get("coins", {})
+                prices_list = []
+                for k, v in coins_data.items():
+                    if k.lower() == coin_key.lower():
+                        prices_list = v.get("prices", [])
+                        break
+
+                for req_ts in batch:
+                    best_price = 0.0
+                    best_diff = 999999999
+                    for p_item in prices_list:
+                        pts = int(p_item.get("timestamp", 0))
+                        diff = abs(pts - req_ts)
+                        if diff < best_diff:
+                            best_diff = diff
+                            best_price = float(p_item.get("price", 0.0))
+                    state["price_cache"][str(req_ts)] = best_price if best_diff <= 14400 else 0.0
+            else:
+                for req_ts in batch:
+                    state["price_cache"][str(req_ts)] = 0.0
+        except Exception as exc:
+            log_msg("[WARN] Batch prezzi storici non riuscito: " + str(exc))
+            for req_ts in batch:
+                state["price_cache"][str(req_ts)] = 0.0
+        time.sleep(0.2)
 
 
-def inspect_tx_swap_flows(tx_hash: str, wallet_addr: str) -> Tuple[float, float, int]:
+def get_cached_historical_price(state: Dict[str, Any], timestamp: int) -> float:
+    bucket = str((int(timestamp) // 300) * 300)
+    return float(state["price_cache"].get(bucket, 0.0))
+
+
+def inspect_tx_swap_flows(tx_hash: str, wallet_addr: str) -> Tuple[str, float, float, int]:
     """
     Analizza la ricevuta della transazione per rilevare flussi di stablecoin,
     WETH/ETH o altri token ERC-20 scambiati su DEX.
@@ -544,7 +595,7 @@ def inspect_tx_swap_flows(tx_hash: str, wallet_addr: str) -> Tuple[float, float,
     try:
         receipt = rpc_call("eth_getTransactionReceipt", [tx_hash], retries=2)
         if not receipt:
-            return 0.0, 0.0, 0
+            return tx_hash, 0.0, 0.0, 0
 
         for log in receipt.get("logs", []):
             topics = log.get("topics", [])
@@ -568,7 +619,9 @@ def inspect_tx_swap_flows(tx_hash: str, wallet_addr: str) -> Tuple[float, float,
                     if src == w_addr or dst == w_addr:
                         other_token_swap = 1
 
-        if stable_out == 0.0 and stable_in == 0.0 and other_token_swap == 0:
+        # Controlla native ETH solo se il wallet stesso ha inviato la tx e non ci sono altri token
+        tx_from = str(receipt.get("from", "")).lower()
+        if stable_out == 0.0 and stable_in == 0.0 and other_token_swap == 0 and tx_from == w_addr:
             tx_obj = rpc_call("eth_getTransactionByHash", [tx_hash], retries=2)
             if tx_obj:
                 val_wei = int(tx_obj.get("value", "0x0"), 16)
@@ -576,9 +629,9 @@ def inspect_tx_swap_flows(tx_hash: str, wallet_addr: str) -> Tuple[float, float,
                     other_token_swap = 1
 
     except Exception as exc:
-        print("[WARN] Receipt non ispezionabile per " + tx_hash + ": " + str(exc))
+        log_msg("[WARN] Receipt non ispezionabile per " + tx_hash + ": " + str(exc))
 
-    return stable_out, stable_in, other_token_swap
+    return tx_hash, stable_out, stable_in, other_token_swap
 
 
 def get_market_data() -> Dict[str, Any]:
@@ -611,7 +664,7 @@ def get_market_data() -> Dict[str, Any]:
                     circulating_supply = float(c_sup)
                 source = "CoinGecko"
     except Exception as exc:
-        print("[WARN] CoinGecko non raggiungibile: " + str(exc))
+        log_msg("[WARN] CoinGecko non raggiungibile: " + str(exc))
 
     # 2. DefiLlama fallback
     if source != "CoinGecko":
@@ -627,7 +680,7 @@ def get_market_data() -> Dict[str, Any]:
                         price_eur = price_usd * 0.92
                         source = "DefiLlama"
         except Exception as exc:
-            print("[WARN] DefiLlama non raggiungibile: " + str(exc))
+            log_msg("[WARN] DefiLlama non raggiungibile: " + str(exc))
 
     return {
         "price_usd": price_usd,
@@ -904,7 +957,7 @@ def main() -> None:
     for w_addr, w_info in state["wallets"].items():
         start_blk = int(w_info["last_synced_block"]) + 1
         if start_blk <= latest_block:
-            print(
+            log_msg(
                 "[INFO] Scansione "
                 + w_info["label"]
                 + " ("
@@ -916,58 +969,102 @@ def main() -> None:
             )
             events = fetch_wallet_transfers(token_addr, w_addr, start_blk, latest_block)
 
+            # Filtra solo gli eventi non ancora indicizzati
+            pending_events = []
             for ev in events:
                 tx_key = ev["tx_hash"] + ":" + str(ev["log_index"])
                 if tx_key in state["transactions"]:
                     continue
-
                 amount_winr = ev["raw_value"] / (10 ** decimals)
                 if amount_winr <= 0:
                     continue
+                pending_events.append((tx_key, ev, amount_winr))
 
-                blk_num = int(ev["block_number"])
-                ts = int(ev["timestamp"])
-                if ts <= 0:
-                    ts = get_block_timestamp(state, blk_num)
+            log_msg("[INFO] Nuovi eventi da elaborare: " + str(len(pending_events)))
 
-                src = ev["from_addr"].lower()
-                dst = ev["to_addr"].lower()
+            if pending_events:
+                # 1. Risolvi timestamp mancanti e verifica contratti (indirizzi unici)
+                unique_addrs = set()
+                timestamps_needed = []
+                for _, ev, _ in pending_events:
+                    unique_addrs.add(ev["from_addr"].lower())
+                    unique_addrs.add(ev["to_addr"].lower())
+                    if int(ev["timestamp"]) <= 0:
+                        ev["timestamp"] = get_block_timestamp(state, int(ev["block_number"]))
+                    timestamps_needed.append(int(ev["timestamp"]))
 
-                src_is_ctr = is_contract_address(state, src)
-                dst_is_ctr = is_contract_address(state, dst)
+                for addr in unique_addrs:
+                    is_contract_address(state, addr)
 
-                ref_wallet = dst if dst == w_addr else src
-                s_out, s_in, eth_swp = inspect_tx_swap_flows(ev["tx_hash"], ref_wallet)
+                # 2. Recupera prezzi storici in batch (50 timestamp per chiamata)
+                fetch_batch_historical_prices(state, timestamps_needed)
 
-                hist_price = get_historical_price_usd(ts)
-                if hist_price == 0.0:
-                    if s_out > 0:
-                        hist_price = s_out / amount_winr
-                    elif s_in > 0:
-                        hist_price = s_in / amount_winr
+                # 3. Ispeziona ricevute swap in parallelo (6 worker)
+                tx_tasks: Dict[str, str] = {}
+                for _, ev, _ in pending_events:
+                    txh = ev["tx_hash"]
+                    if txh not in tx_tasks:
+                        dst = ev["to_addr"].lower()
+                        src = ev["from_addr"].lower()
+                        tx_tasks[txh] = dst if dst == w_addr else src
 
-                state["transactions"][tx_key] = {
-                    "tx_hash": ev["tx_hash"],
-                    "log_index": int(ev["log_index"]),
-                    "block_number": blk_num,
-                    "timestamp": ts,
-                    "from_addr": src,
-                    "to_addr": dst,
-                    "from_is_contract": src_is_ctr,
-                    "to_is_contract": dst_is_ctr,
-                    "amount_winr": amount_winr,
-                    "price_usd": hist_price,
-                    "stablecoin_usd_out": s_out,
-                    "stablecoin_usd_in": s_in,
-                    "eth_or_other_swap": eth_swp,
-                }
-                new_count += 1
-                time.sleep(0.06)
+                flows_map: Dict[str, Tuple[float, float, int]] = {}
+                total_tx_tasks = len(tx_tasks)
+                log_msg("[INFO] Analisi ricevute DEX per " + str(total_tx_tasks) + " transazioni uniche...")
+
+                with ThreadPoolExecutor(max_workers=6) as executor:
+                    futures = [
+                        executor.submit(inspect_tx_swap_flows, txh, ref_w)
+                        for txh, ref_w in tx_tasks.items()
+                    ]
+                    done_tasks = 0
+                    for fut in as_completed(futures):
+                        txh_res, s_out, s_in, eth_swp = fut.result()
+                        flows_map[txh_res] = (s_out, s_in, eth_swp)
+                        done_tasks += 1
+                        if done_tasks % 50 == 0 or done_tasks == total_tx_tasks:
+                            log_msg("[INFO] Ricevute analizzate: " + str(done_tasks) + "/" + str(total_tx_tasks))
+
+                # 4. Registra tutti gli eventi nello stato
+                for tx_key, ev, amount_winr in pending_events:
+                    blk_num = int(ev["block_number"])
+                    ts = int(ev["timestamp"])
+                    src = ev["from_addr"].lower()
+                    dst = ev["to_addr"].lower()
+
+                    src_is_ctr = is_contract_address(state, src)
+                    dst_is_ctr = is_contract_address(state, dst)
+                    s_out, s_in, eth_swp = flows_map.get(ev["tx_hash"], (0.0, 0.0, 0))
+
+                    hist_price = get_cached_historical_price(state, ts)
+                    if hist_price == 0.0:
+                        if s_out > 0:
+                            hist_price = s_out / amount_winr
+                        elif s_in > 0:
+                            hist_price = s_in / amount_winr
+
+                    state["transactions"][tx_key] = {
+                        "tx_hash": ev["tx_hash"],
+                        "log_index": int(ev["log_index"]),
+                        "block_number": blk_num,
+                        "timestamp": ts,
+                        "from_addr": src,
+                        "to_addr": dst,
+                        "from_is_contract": src_is_ctr,
+                        "to_is_contract": dst_is_ctr,
+                        "amount_winr": amount_winr,
+                        "price_usd": hist_price,
+                        "stablecoin_usd_out": s_out,
+                        "stablecoin_usd_in": s_in,
+                        "eth_or_other_swap": eth_swp,
+                    }
+                    new_count += 1
 
         live_bal = get_erc20_balance(token_addr, w_addr, decimals)
         w_info["live_balance_winr"] = live_bal
         w_info["last_synced_block"] = latest_block
 
+    log_msg("[INFO] Recupero prezzo live e metriche di mercato...")
     market = get_market_data()
     dashboard_data = build_dashboard_payload(state, market, latest_block)
 
@@ -976,12 +1073,12 @@ def main() -> None:
     with open(PARAMS["OUTPUT_JSON"], "w", encoding="utf-8") as f:
         json.dump(dashboard_data, f, indent=2)
 
-    print("[DONE] Sincronizzazione completata. Nuovi eventi indicizzati: " + str(new_count))
+    log_msg("[DONE] Sincronizzazione completata. Nuovi eventi indicizzati: " + str(new_count))
 
 
 if __name__ == "__main__":
     try:
         main()
     except Exception as err:
-        print("[ERROR] " + str(err))
+        log_msg("[ERROR] " + str(err))
         sys.exit(1)
