@@ -1,0 +1,621 @@
+<!DOCTYPE html>
+<html lang="it">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>WINR Arbitrum Whale Monitor</title>
+  <script src="https://cdn.jsdelivr.net/npm/chart.js@4.4.1/dist/chart.umd.min.js"></script>
+  <style>
+    :root {
+      --bg: #0b0f19;
+      --card: #111827;
+      --card-alt: #161f33;
+      --border: #1f2937;
+      --text: #f3f4f6;
+      --muted: #9ca3af;
+      --accent: #3b82f6;
+      --accent-hover: #2563eb;
+      --green: #10b981;
+      --green-bg: rgba(16, 185, 129, 0.14);
+      --red: #ef4444;
+      --red-bg: rgba(239, 68, 68, 0.14);
+      --amber: #f59e0b;
+      --amber-bg: rgba(245, 158, 11, 0.14);
+      --purple: #8b5cf6;
+      --purple-bg: rgba(139, 92, 246, 0.14);
+    }
+
+    * { box-sizing: border-box; margin: 0; padding: 0; }
+    body {
+      font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Inter, sans-serif;
+      background: var(--bg);
+      color: var(--text);
+      line-height: 1.5;
+      padding: 20px;
+    }
+
+    .container { max-width: 1380px; margin: 0 auto; }
+
+    header {
+      display: flex;
+      flex-wrap: wrap;
+      justify-content: space-between;
+      align-items: center;
+      gap: 16px;
+      background: var(--card);
+      border: 1px solid var(--border);
+      border-radius: 12px;
+      padding: 20px 24px;
+      margin-bottom: 20px;
+    }
+
+    .title-area h1 {
+      font-size: 1.45rem;
+      font-weight: 700;
+      display: flex;
+      align-items: center;
+      gap: 10px;
+    }
+
+    .badge-chain {
+      font-size: 0.72rem;
+      background: rgba(59, 130, 246, 0.18);
+      color: #60a5fa;
+      border: 1px solid rgba(59, 130, 246, 0.35);
+      padding: 2px 8px;
+      border-radius: 999px;
+      font-weight: 600;
+    }
+
+    .subtitle {
+      font-size: 0.85rem;
+      color: var(--muted);
+      margin-top: 4px;
+    }
+
+    .subtitle a { color: #60a5fa; text-decoration: none; }
+    .subtitle a:hover { text-decoration: underline; }
+
+    .header-actions {
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      gap: 10px;
+    }
+
+    .price-pill {
+      background: var(--card-alt);
+      border: 1px solid var(--border);
+      padding: 8px 14px;
+      border-radius: 8px;
+      font-size: 0.88rem;
+      display: flex;
+      align-items: center;
+      gap: 8px;
+    }
+
+    .btn {
+      background: var(--accent);
+      color: #fff;
+      border: none;
+      border-radius: 8px;
+      padding: 9px 14px;
+      font-size: 0.85rem;
+      font-weight: 600;
+      cursor: pointer;
+      transition: background 0.15s;
+    }
+    .btn:hover { background: var(--accent-hover); }
+    .btn-secondary {
+      background: var(--card-alt);
+      border: 1px solid var(--border);
+      color: var(--text);
+    }
+    .btn-secondary:hover { background: #1f2937; }
+    .btn-sm { padding: 4px 10px; font-size: 0.78rem; }
+
+    .kpi-grid {
+      display: grid;
+      grid-template-columns: repeat(auto-fit, minmax(250px, 1fr));
+      gap: 16px;
+      margin-bottom: 20px;
+    }
+
+    .card {
+      background: var(--card);
+      border: 1px solid var(--border);
+      border-radius: 12px;
+      padding: 18px 20px;
+    }
+
+    .kpi-label {
+      font-size: 0.78rem;
+      text-transform: uppercase;
+      letter-spacing: 0.04em;
+      color: var(--muted);
+      margin-bottom: 6px;
+    }
+
+    .kpi-value {
+      font-size: 1.55rem;
+      font-weight: 700;
+      margin-bottom: 6px;
+    }
+
+    .kpi-sub {
+      font-size: 0.82rem;
+      color: var(--muted);
+      display: flex;
+      flex-direction: column;
+      gap: 2px;
+    }
+
+    .pos { color: var(--green); }
+    .neg { color: var(--red); }
+
+    .section-title {
+      font-size: 1.05rem;
+      font-weight: 600;
+      margin-bottom: 14px;
+      display: flex;
+      justify-content: space-between;
+      align-items: center;
+      flex-wrap: wrap;
+      gap: 10px;
+    }
+
+    .chart-box {
+      position: relative;
+      height: 310px;
+      width: 100%;
+    }
+
+    .two-col {
+      display: grid;
+      grid-template-columns: 1fr 1fr;
+      gap: 16px;
+      margin-top: 20px;
+      margin-bottom: 20px;
+    }
+
+    @media (max-width: 960px) {
+      .two-col { grid-template-columns: 1fr; }
+    }
+
+    .table-wrap { overflow-x: auto; }
+
+    table {
+      width: 100%;
+      border-collapse: collapse;
+      font-size: 0.85rem;
+    }
+
+    th, td {
+      text-align: left;
+      padding: 10px 12px;
+      border-bottom: 1px solid var(--border);
+      white-space: nowrap;
+    }
+
+    th {
+      color: var(--muted);
+      font-weight: 600;
+      font-size: 0.76rem;
+      text-transform: uppercase;
+      letter-spacing: 0.03em;
+      background: var(--card-alt);
+    }
+
+    tr:hover td { background: rgba(255, 255, 255, 0.02); }
+
+    a.mono {
+      font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+      color: #60a5fa;
+      text-decoration: none;
+    }
+    a.mono:hover { text-decoration: underline; }
+
+    .badge {
+      display: inline-block;
+      padding: 2px 8px;
+      border-radius: 6px;
+      font-size: 0.74rem;
+      font-weight: 600;
+    }
+    .b-buy { background: var(--green-bg); color: var(--green); }
+    .b-sell { background: var(--red-bg); color: var(--red); }
+    .b-stake { background: var(--purple-bg); color: #a78bfa; }
+    .b-reward { background: var(--amber-bg); color: var(--amber); }
+    .b-ext { background: rgba(156, 163, 175, 0.16); color: #d1d5db; }
+
+    .filters {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 10px;
+      margin-bottom: 14px;
+    }
+
+    input, select {
+      background: var(--card-alt);
+      border: 1px solid var(--border);
+      color: var(--text);
+      border-radius: 8px;
+      padding: 8px 12px;
+      font-size: 0.84rem;
+    }
+
+    .status-banner {
+      display: none;
+      padding: 12px 16px;
+      border-radius: 8px;
+      margin-bottom: 16px;
+      font-size: 0.86rem;
+      background: rgba(59, 130, 246, 0.15);
+      border: 1px solid rgba(59, 130, 246, 0.4);
+      color: #93c5fd;
+    }
+
+    .modal-backdrop {
+      display: none;
+      position: fixed;
+      inset: 0;
+      background: rgba(0, 0, 0, 0.72);
+      z-index: 50;
+      align-items: center;
+      justify-content: center;
+      padding: 16px;
+    }
+
+    .modal {
+      background: var(--card);
+      border: 1px solid var(--border);
+      border-radius: 12px;
+      max-width: 460px;
+      width: 100%;
+      padding: 22px;
+    }
+
+    .modal h3 { margin-bottom: 10px; font-size: 1.1rem; }
+    .modal p { font-size: 0.84rem; color: var(--muted); margin-bottom: 14px; }
+    .modal label { display: block; font-size: 0.8rem; color: var(--muted); margin-bottom: 4px; }
+    .modal input { width: 100%; margin-bottom: 12px; }
+    .modal-actions { display: flex; justify-content: flex-end; gap: 8px; margin-top: 6px; }
+  </style>
+</head>
+<body>
+  <div class="container">
+    <div id="statusBanner" class="status-banner"></div>
+
+    <header>
+      <div class="title-area">
+        <h1>
+          <span id="projectName">WINR Arbitrum Whale Monitor</span>
+          <span class="badge-chain">Arbitrum One</span>
+        </h1>
+        <div class="subtitle">
+          Token: <a id="tokenLink" href="#" target="_blank" rel="noopener">0xD77B...A46E</a>
+          &bull; Ultimo sync: <strong id="lastSync">-</strong>
+          &bull; Blocco: <span id="latestBlock">-</span>
+        </div>
+      </div>
+
+      <div class="header-actions">
+        <div class="price-pill">
+          <span>Prezzo WINR:</span>
+          <strong id="livePriceUsd">$0.000000</strong>
+          <span id="livePriceEur" style="color: var(--muted);">(€0.000000)</span>
+          <span id="change24h">0.00%</span>
+        </div>
+        <button class="btn" onclick="triggerSync()">Aggiorna ora</button>
+        <button class="btn btn-secondary" onclick="openAddWalletModal()">+ Wallet</button>
+        <button class="btn btn-secondary" onclick="openTokenModal()">Token GitHub</button>
+      </div>
+    </header>
+
+    <div class="kpi-grid">
+      <div class="card">
+        <div class="kpi-label">WINR accumulati totali</div>
+        <div class="kpi-value" id="totalWinr">-</div>
+        <div class="kpi-sub">
+          <span>Liquidi: <strong id="liquidWinr">-</strong></span>
+          <span>In staking: <strong id="stakedWinr">-</strong></span>
+          <span>Quota circolante: <strong id="circulatingPct">-</strong></span>
+        </div>
+      </div>
+
+      <div class="card">
+        <div class="kpi-label">Valore attuale posizione</div>
+        <div class="kpi-value" id="valUsd">-</div>
+        <div class="kpi-sub">
+          <span>Controvalore EUR: <strong id="valEur">-</strong></span>
+          <span>Fonte prezzo: <span id="priceSource">-</span></span>
+        </div>
+      </div>
+
+      <div class="card">
+        <div class="kpi-label">Prezzo medio di carico (PMC)</div>
+        <div class="kpi-value" id="pmcBuy">-</div>
+        <div class="kpi-sub">
+          <span>PMC diluito (con reward): <strong id="pmcDiluted">-</strong></span>
+          <span>Break-even netto: <strong id="pmcBreakeven">-</strong></span>
+        </div>
+      </div>
+
+      <div class="card">
+        <div class="kpi-label">PnL stimato</div>
+        <div class="kpi-value" id="unrealizedPnl">-</div>
+        <div class="kpi-sub">
+          <span>Variazione vs PMC: <strong id="unrealizedPct">-</strong></span>
+          <span>PnL realizzato vendite: <strong id="realizedPnl">-</strong></span>
+        </div>
+      </div>
+
+      <div class="card">
+        <div class="kpi-label">Volumi storici operativi</div>
+        <div class="kpi-value" id="boughtWinr">-</div>
+        <div class="kpi-sub">
+          <span>Totale acquistato: <strong id="boughtUsd">-</strong></span>
+          <span>Totale venduto: <strong id="soldInfo">-</strong></span>
+          <span>Reward staking: <strong id="rewardsWinr">-</strong></span>
+        </div>
+      </div>
+    </div>
+
+    <div class="card">
+      <div class="section-title">
+        <span>Andamento accumulo WINR nel tempo</span>
+      </div>
+      <div class="chart-box">
+        <canvas id="winrChart"></canvas>
+      </div>
+    </div>
+
+    <div class="two-col">
+      <div class="card">
+        <div class="section-title">
+          <span>Wallet monitorati</span>
+        </div>
+        <div class="table-wrap">
+          <table>
+            <thead>
+              <tr>
+                <th>Etichetta</th>
+                <th>Indirizzo</th>
+                <th>Saldo WINR</th>
+                <th>Valore USD</th>
+              </tr>
+            </thead>
+            <tbody id="walletsBody"></tbody>
+          </table>
+        </div>
+
+        <div id="stakingSection" style="margin-top: 18px; display: none;">
+          <div class="section-title" style="font-size: 0.95rem;">
+            <span>Contratti staking rilevati</span>
+          </div>
+          <div class="table-wrap">
+            <table>
+              <thead>
+                <tr>
+                  <th>Contratto</th>
+                  <th>WINR in staking</th>
+                  <th>Valore USD</th>
+                </tr>
+              </thead>
+              <tbody id="stakingBody"></tbody>
+            </table>
+          </div>
+        </div>
+      </div>
+
+      <div class="card">
+        <div class="section-title">
+          <span>Indirizzi esterni destinatari (possibili wallet collegati)</span>
+        </div>
+        <div class="table-wrap">
+          <table>
+            <thead>
+              <tr>
+                <th>Indirizzo</th>
+                <th>WINR ricevuti</th>
+                <th>Saldo attuale</th>
+                <th>Azione</th>
+              </tr>
+            </thead>
+            <tbody id="discoveredBody"></tbody>
+          </table>
+        </div>
+      </div>
+    </div>
+
+    <div class="card">
+      <div class="section-title">
+        <span>Storico movimenti WINR (<span id="txCount">0</span>)</span>
+      </div>
+
+      <div class="filters">
+        <select id="typeFilter" onchange="renderTransactions()">
+          <option value="ALL">Tutte le operazioni</option>
+          <option value="ACQUISTO">Acquisti</option>
+          <option value="VENDITA">Vendite</option>
+          <option value="STAKING IN">Staking In</option>
+          <option value="UNSTAKE">Unstake</option>
+          <option value="REWARD STAKING">Reward Staking</option>
+          <option value="ENTRATA DA ESTERNO">Entrate da esterno</option>
+          <option value="INVIO A ESTERNO">Invii a esterno</option>
+          <option value="TRASFERIMENTO INTERNO">Trasferimenti interni</option>
+        </select>
+        <input type="text" id="searchFilter" placeholder="Cerca indirizzo o hash tx..." oninput="renderTransactions()" style="min-width: 260px;" />
+      </div>
+
+      <div class="table-wrap">
+        <table>
+          <thead>
+            <tr>
+              <th>Data (UTC)</th>
+              <th>Tipo</th>
+              <th>Quantità WINR</th>
+              <th>Prezzo exec.</th>
+              <th>Controvalore</th>
+              <th>Da -> A</th>
+              <th>Cumulativo</th>
+              <th>TX</th>
+            </tr>
+          </thead>
+          <tbody id="txBody"></tbody>
+        </table>
+      </div>
+    </div>
+  </div>
+
+  <!-- Modal Token GitHub -->
+  <div id="tokenModal" class="modal-backdrop">
+    <div class="modal">
+      <h3>Configura token GitHub personale</h3>
+      <p>
+        Il token viene salvato solo nel <strong>localStorage</strong> di questo browser e serve per avviare la GitHub Action direttamente dalla pagina. Richiede permesso <code>Actions: Read and write</code> sul repository.
+      </p>
+      <label for="ghTokenInput">GitHub Personal Access Token (github_pat_... o ghp_...)</label>
+      <input type="password" id="ghTokenInput" placeholder="Incolla qui il tuo token GitHub" />
+      <div class="modal-actions">
+        <button class="btn btn-secondary" onclick="clearGhToken()">Rimuovi</button>
+        <button class="btn btn-secondary" onclick="closeModals()">Annulla</button>
+        <button class="btn" onclick="saveGhToken()">Salva token</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- Modal Aggiungi Wallet -->
+  <div id="walletModal" class="modal-backdrop">
+    <div class="modal">
+      <h3>Aggiungi wallet al monitoraggio</h3>
+      <p>
+        Avvia il workflow GitHub Actions includendo un nuovo indirizzo Arbitrum nel cluster monitorato.
+      </p>
+      <label for="newWalletAddr">Indirizzo wallet (0x...)</label>
+      <input type="text" id="newWalletAddr" placeholder="0x..." />
+      <label for="newWalletLabel">Etichetta (opzionale)</label>
+      <input type="text" id="newWalletLabel" placeholder="Es. Wallet Secondario" />
+      <div class="modal-actions">
+        <button class="btn btn-secondary" onclick="closeModals()">Annulla</button>
+        <button class="btn" onclick="submitNewWallet()">Aggiungi e sincronizza</button>
+      </div>
+    </div>
+  </div>
+
+  <script>
+    const REPO_OWNER = "albero78-jpg";
+    const REPO_NAME = "winr-whale-monitor";
+    const WORKFLOW_FILE = "sync.yml";
+    const TOKEN_STORAGE_KEY = "winr_monitor_gh_pat";
+
+    let globalData = null;
+    let chartInstance = null;
+
+    function fmtNum(n, dec = 2) {
+      if (n === null || n === undefined || isNaN(n)) return "-";
+      return Number(n).toLocaleString("it-IT", {
+        minimumFractionDigits: dec,
+        maximumFractionDigits: dec
+      });
+    }
+
+    function fmtPrice(p) {
+      if (!p || p <= 0) return "$0.000000";
+      return "$" + Number(p).toFixed(6);
+    }
+
+    function shortAddr(addr) {
+      if (!addr || addr.length < 12) return addr || "-";
+      return addr.slice(0, 6) + "..." + addr.slice(-4);
+    }
+
+    function showBanner(msg, isError = false) {
+      const el = document.getElementById("statusBanner");
+      el.textContent = msg;
+      el.style.display = "block";
+      el.style.background = isError ? "rgba(239, 68, 68, 0.16)" : "rgba(59, 130, 246, 0.15)";
+      el.style.borderColor = isError ? "rgba(239, 68, 68, 0.45)" : "rgba(59, 130, 246, 0.4)";
+      el.style.color = isError ? "#fca5a5" : "#93c5fd";
+    }
+
+    function getBadgeClass(type) {
+      if (type.includes("ACQUISTO")) return "b-buy";
+      if (type.includes("VENDITA")) return "b-sell";
+      if (type.includes("REWARD")) return "b-reward";
+      if (type.includes("STAKING") || type.includes("UNSTAKE")) return "b-stake";
+      return "b-ext";
+    }
+
+    async function loadDashboard() {
+      try {
+        const res = await fetch("./data.json?t=" + Date.now());
+        if (!res.ok) throw new Error("Impossibile caricare data.json (" + res.status + ")");
+        globalData = await res.json();
+        renderAll();
+      } catch (err) {
+        showBanner("Errore caricamento dati: " + err.message, true);
+      }
+    }
+
+    function renderAll() {
+      if (!globalData) return;
+
+      const m = globalData.metrics || {};
+      const mkt = globalData.market || {};
+
+      document.getElementById("projectName").textContent = globalData.project_name || "WINR Arbitrum Whale Monitor";
+      const tokenLink = document.getElementById("tokenLink");
+      tokenLink.textContent = shortAddr(globalData.token_address);
+      tokenLink.href = "https://arbiscan.io/token/" + globalData.token_address;
+
+      if (globalData.last_sync_utc) {
+        const dt = new Date(globalData.last_sync_utc);
+        document.getElementById("lastSync").textContent = dt.toLocaleString("it-IT");
+      }
+      document.getElementById("latestBlock").textContent = fmtNum(globalData.latest_block, 0);
+
+      document.getElementById("livePriceUsd").textContent = fmtPrice(mkt.price_usd);
+      document.getElementById("livePriceEur").textContent = "(€" + Number(mkt.price_eur || 0).toFixed(6) + ")";
+
+      const chg = Number(mkt.change_24h || 0);
+      const chgEl = document.getElementById("change24h");
+      chgEl.textContent = (chg >= 0 ? "+" : "") + chg.toFixed(2) + "%";
+      chgEl.className = chg >= 0 ? "pos" : "neg";
+
+      document.getElementById("totalWinr").textContent = fmtNum(m.total_accumulated_winr, 0) + " WINR";
+      document.getElementById("liquidWinr").textContent = fmtNum(m.live_liquid_winr, 0) + " WINR";
+      document.getElementById("stakedWinr").textContent = fmtNum(m.total_staked_winr, 0) + " WINR";
+      document.getElementById("circulatingPct").textContent = fmtNum(m.circulating_pct, 3) + "%";
+
+      document.getElementById("valUsd").textContent = "$" + fmtNum(m.current_value_usd, 2);
+      document.getElementById("valEur").textContent = "€" + fmtNum(m.current_value_eur, 2);
+      document.getElementById("priceSource").textContent = mkt.source || "-";
+
+      document.getElementById("pmcBuy").textContent = fmtPrice(m.pmc_buy_usd);
+      document.getElementById("pmcDiluted").textContent = fmtPrice(m.pmc_diluted_usd);
+      document.getElementById("pmcBreakeven").textContent = fmtPrice(m.pmc_breakeven_usd);
+
+      const uPnl = Number(m.unrealized_pnl_usd || 0);
+      const uEl = document.getElementById("unrealizedPnl");
+      uEl.textContent = (uPnl >= 0 ? "+$" : "-$") + fmtNum(Math.abs(uPnl), 2);
+      uEl.className = "kpi-value " + (uPnl >= 0 ? "pos" : "neg");
+
+      const uPct = Number(m.unrealized_pnl_pct || 0);
+      const uPctEl = document.getElementById("unrealizedPct");
+      uPctEl.textContent = (uPct >= 0 ? "+" : "") + fmtNum(uPct, 2) + "%";
+      uPctEl.className = uPct >= 0 ? "pos" : "neg";
+
+      const rPnl = Number(m.realized_pnl_usd || 0);
+      const rEl = document.getElementById("realizedPnl");
+      rEl.textContent = (rPnl >= 0 ? "+$" : "-$") + fmtNum(Math.abs(rPnl), 2);
+      rEl.className = rPnl >= 0 ? "pos" : "neg";
+
+      document.getElementById("boughtWinr").textContent = fmtNum(m.total_bought_winr, 0) + " WINR";
+      document.getElementById("boughtUsd").textContent = "$" + fmtNum(m.total_bought_usd, 2);
+      document.getElementById("soldInfo").textContent = fmtNum(m.total_sold_winr, 0) + " WINR ($" + fmtNum(m.total_sold_usd, 2) + ")";
+      document.getElementById("rewardsWinr").textContent = fmtNum(m.total_rewards_winr, 0) + " WINR";
+
+      renderWallets();
+      renderDiscovered();
+      renderChart();
