@@ -1,21 +1,16 @@
 import os
 import sys
-import time
 import json
-import math
-import fcntl
-import sqlite3
-import argparse
-import logging
+import time
 from datetime import datetime, timezone
-from typing import Dict, List, Optional, Tuple, Any
+from typing import Dict, List, Tuple, Any
 import requests
 
 # ==============================================================================
 # PARAMS - MODIFICA QUESTA SEZIONE PER ADATTARE IL BOT
 # ==============================================================================
 PARAMS = {
-    # Nome del progetto mostrato nella dashboard
+    # Titolo mostrato nella dashboard
     "PROJECT_NAME": "WINR Arbitrum Whale Monitor",
 
     # Wallet iniziali da monitorare (puoi aggiungerne altri anche dalla dashboard)
@@ -26,51 +21,43 @@ PARAMS = {
         }
     ],
 
-    # Indirizzo contratto token WINR su Arbitrum One
+    # Contratto token WINR su Arbitrum One
     "TOKEN_ADDRESS": "0xD77B108d4f6cefaa0Cae9506A934e825BEccA46E",
     "TOKEN_SYMBOL": "WINR",
     "TOKEN_DECIMALS": 18,
 
-    # ID CoinGecko per prezzo attuale e circulating supply
+    # Dati di mercato CoinGecko e DefiLlama
     "COINGECKO_COIN_ID": "winr-protocol",
     "DEFILLAMA_CHAIN_PREFIX": "arbitrum",
-
-    # Supply circolante di fallback se CoinGecko fosse temporaneamente irraggiungibile
     "FALLBACK_CIRCULATING_SUPPLY": 565000000.0,
 
-    # Frequenza monitoraggio automatico in ore
-    "SYNC_INTERVAL_HOURS": 12,
+    # Intervallo scansione automatica mostrato nella dashboard (in ore)
+    "SYNC_INTERVAL_HOURS": 24,
 
-    # Blocco Arbitrum di partenza alla prima scansione (circa lancio WINR marzo 2023)
+    # Blocco Arbitrum di partenza alla prima scansione
     "START_BLOCK": 68000000,
 
-    # Opzionale: API key gratuita Etherscan/Arbiscan (se vuota usa Blockscout e Routescan gratis)
+    # Opzionale: API key gratuita Etherscan/Arbiscan (se vuota usa Blockscout e Routescan)
     "ETHERSCAN_API_KEY": "",
 
-    # Indexer API compatibili Etherscan per Arbitrum One (senza chiavi API)
+    # Indexer storici gratuiti per Arbitrum One (nessuna chiave richiesta)
     "INDEXER_APIS": [
         "https://arbitrum.blockscout.com/api",
         "https://api.routescan.io/v2/network/mainnet/evm/42161/etherscan/api",
     ],
 
-    # Dimensione blocco per eventuale fallback eth_getLogs
-    "LOG_CHUNK_SIZE": 45000,
-
-    # Endpoint RPC Arbitrum One (con fallback automatico in caso di timeout)
+    # RPC pubblici Arbitrum One per saldi live e ricevute transazioni
     "ARBITRUM_RPCS": [
         "https://arbitrum-one-rpc.publicnode.com",
         "https://arb1.arbitrum.io/rpc",
     ],
 
-    # Percorso file database SQLite e file di lock
-    "DB_PATH": os.path.join(os.path.dirname(os.path.abspath(__file__)), "winr_monitor.db"),
-    "LOCK_PATH": os.path.join(os.path.dirname(os.path.abspath(__file__)), ".winr_sync.lock"),
+    # File di stato incrementale e output JSON per la dashboard
+    "STATE_FILE": "data/state.json",
+    "OUTPUT_JSON": "docs/data.json",
 }
 # ==============================================================================
 
-DB_PATH = PARAMS["DB_PATH"]
-
-# Eventi standard ERC-20 e token di pagamento su Arbitrum One
 TRANSFER_TOPIC = "0xddf252ad1be2c89b69c2b068fc378daa952ba7f163c4a11628f55a4df523b3ef"
 
 STABLECOINS_ARBITRUM = {
@@ -81,13 +68,6 @@ STABLECOINS_ARBITRUM = {
 }
 
 WETH_ARBITRUM = "0x82af49447d8a07e3bd95bd0d56f35241523fbab1"
-
-logging.basicConfig(
-    level=logging.INFO,
-    format="%(asctime)s [%(levelname)s] %(message)s",
-    datefmt="%Y-%m-%d %H:%M:%S",
-)
-logger = logging.getLogger("winr_tracker")
 
 
 def parse_int(val: Any, default: int = 0) -> int:
@@ -101,88 +81,57 @@ def parse_int(val: Any, default: int = 0) -> int:
     return int(s)
 
 
-def get_db_connection() -> sqlite3.Connection:
-    conn = sqlite3.connect(DB_PATH, timeout=30.0, check_same_thread=False)
-    conn.row_factory = sqlite3.Row
-    conn.execute("PRAGMA journal_mode=WAL;")
-    conn.execute("PRAGMA synchronous=NORMAL;")
-    return conn
+def unpad_topic_address(topic: str) -> str:
+    return "0x" + topic[-40:].lower()
 
 
-def init_db() -> None:
-    conn = get_db_connection()
-    with conn:
-        conn.execute(
-            """
-            CREATE TABLE IF NOT EXISTS wallets (
-                address TEXT PRIMARY KEY,
-                label TEXT NOT NULL,
-                is_active INTEGER NOT NULL DEFAULT 1,
-                last_synced_block INTEGER NOT NULL,
-                live_balance_winr REAL NOT NULL DEFAULT 0.0,
-                added_at TEXT NOT NULL
-            )
-            """
-        )
-        conn.execute(
-            """
-            CREATE TABLE IF NOT EXISTS transactions (
-                tx_hash TEXT NOT NULL,
-                log_index INTEGER NOT NULL,
-                block_number INTEGER NOT NULL,
-                timestamp INTEGER NOT NULL,
-                from_addr TEXT NOT NULL,
-                to_addr TEXT NOT NULL,
-                from_is_contract INTEGER NOT NULL DEFAULT 0,
-                to_is_contract INTEGER NOT NULL DEFAULT 0,
-                amount_winr REAL NOT NULL,
-                price_usd REAL NOT NULL DEFAULT 0.0,
-                stablecoin_usd_out REAL NOT NULL DEFAULT 0.0,
-                stablecoin_usd_in REAL NOT NULL DEFAULT 0.0,
-                eth_or_other_swap INTEGER NOT NULL DEFAULT 0,
-                PRIMARY KEY (tx_hash, log_index)
-            )
-            """
-        )
-        conn.execute(
-            """
-            CREATE TABLE IF NOT EXISTS address_meta (
-                address TEXT PRIMARY KEY,
-                is_contract INTEGER NOT NULL,
-                checked_at TEXT NOT NULL
-            )
-            """
-        )
-        conn.execute(
-            """
-            CREATE TABLE IF NOT EXISTS block_cache (
-                block_number INTEGER PRIMARY KEY,
-                timestamp INTEGER NOT NULL
-            )
-            """
-        )
-        conn.execute(
-            """
-            CREATE TABLE IF NOT EXISTS system_state (
-                key TEXT PRIMARY KEY,
-                value TEXT NOT NULL
-            )
-            """
-        )
+def load_state() -> Dict[str, Any]:
+    path = PARAMS["STATE_FILE"]
+    if os.path.exists(path):
+        with open(path, "r", encoding="utf-8") as f:
+            state = json.load(f)
+    else:
+        state = {}
 
-        # Inserisce i wallet configurati in PARAMS se non ancora presenti
-        now_iso = datetime.now(timezone.utc).isoformat()
-        for w in PARAMS["WATCHED_WALLETS"]:
-            addr = w["address"].strip().lower()
-            label = w.get("label", addr[:10])
-            conn.execute(
-                """
-                INSERT OR IGNORE INTO wallets (address, label, is_active, last_synced_block, live_balance_winr, added_at)
-                VALUES (?, ?, 1, ?, 0.0, ?)
-                """,
-                (addr, label, int(PARAMS["START_BLOCK"]), now_iso),
-            )
-    conn.close()
+    state.setdefault("wallets", {})
+    state.setdefault("transactions", {})
+    state.setdefault("address_meta", {})
+    state.setdefault("block_cache", {})
+
+    # Assicura che i wallet definiti in PARAMS siano presenti
+    for w in PARAMS["WATCHED_WALLETS"]:
+        addr = w["address"].strip().lower()
+        if addr not in state["wallets"]:
+            state["wallets"][addr] = {
+                "address": addr,
+                "label": w.get("label", addr[:10]),
+                "last_synced_block": int(PARAMS["START_BLOCK"]),
+                "live_balance_winr": 0.0,
+            }
+        else:
+            state["wallets"][addr]["label"] = w.get("label", state["wallets"][addr]["label"])
+
+    # Eventuale nuovo wallet passato manualmente da GitHub Actions
+    extra_addr = os.environ.get("ADD_WALLET", "").strip().lower()
+    extra_label = os.environ.get("ADD_WALLET_LABEL", "").strip()
+    if extra_addr.startswith("0x") and len(extra_addr) == 42:
+        if extra_addr not in state["wallets"]:
+            state["wallets"][extra_addr] = {
+                "address": extra_addr,
+                "label": extra_label or ("Collegato " + extra_addr[:8]),
+                "last_synced_block": int(PARAMS["START_BLOCK"]),
+                "live_balance_winr": 0.0,
+            }
+        elif extra_label:
+            state["wallets"][extra_addr]["label"] = extra_label
+
+    return state
+
+
+def save_state(state: Dict[str, Any]) -> None:
+    os.makedirs(os.path.dirname(PARAMS["STATE_FILE"]), exist_ok=True)
+    with open(PARAMS["STATE_FILE"], "w", encoding="utf-8") as f:
+        json.dump(state, f, indent=2)
 
 
 def rpc_call(method: str, params: list, retries: int = 3) -> Any:
@@ -199,18 +148,18 @@ def rpc_call(method: str, params: list, retries: int = 3) -> Any:
                 }
                 resp = requests.post(rpc_url, json=payload, timeout=20)
                 if resp.status_code != 200:
-                    last_err = f"HTTP {resp.status_code} da {rpc_url}"
+                    last_err = "HTTP " + str(resp.status_code)
                     continue
                 data = resp.json()
                 if "error" in data and data["error"] is not None:
-                    last_err = f"RPC error {data['error']} da {rpc_url}"
+                    last_err = str(data["error"])
                     continue
                 return data.get("result")
             except Exception as exc:
                 last_err = str(exc)
                 continue
         time.sleep(0.5 * (attempt + 1))
-    raise RuntimeError(f"Chiamata RPC fallita ({method}): {last_err}")
+    raise RuntimeError("RPC call failed (" + method + "): " + str(last_err))
 
 
 def get_latest_block() -> int:
@@ -218,49 +167,27 @@ def get_latest_block() -> int:
     return int(res, 16)
 
 
-def pad_topic_address(address: str) -> str:
-    clean = address.lower().replace("0x", "").zfill(64)
-    return "0x" + clean
-
-
-def unpad_topic_address(topic: str) -> str:
-    return "0x" + topic[-40:].lower()
-
-
-def is_contract_address(conn: sqlite3.Connection, address: str) -> bool:
+def is_contract_address(state: Dict[str, Any], address: str) -> bool:
     addr = address.lower()
     if addr == "0x0000000000000000000000000000000000000000":
         return False
-    row = conn.execute(
-        "SELECT is_contract FROM address_meta WHERE address = ?", (addr,)
-    ).fetchone()
-    if row is not None:
-        return bool(row["is_contract"])
+    if addr in state["address_meta"]:
+        return bool(state["address_meta"][addr])
 
     code = rpc_call("eth_getCode", [addr, "latest"])
-    is_ctr = 1 if (code and code != "0x" and len(code) > 2) else 0
-    with conn:
-        conn.execute(
-            "INSERT OR REPLACE INTO address_meta (address, is_contract, checked_at) VALUES (?, ?, ?)",
-            (addr, is_ctr, datetime.now(timezone.utc).isoformat()),
-        )
-    return bool(is_ctr)
+    is_ctr = bool(code and code != "0x" and len(code) > 2)
+    state["address_meta"][addr] = is_ctr
+    return is_ctr
 
 
-def get_block_timestamp(conn: sqlite3.Connection, block_number: int) -> int:
-    row = conn.execute(
-        "SELECT timestamp FROM block_cache WHERE block_number = ?", (block_number,)
-    ).fetchone()
-    if row is not None:
-        return int(row["timestamp"])
+def get_block_timestamp(state: Dict[str, Any], block_number: int) -> int:
+    key = str(block_number)
+    if key in state["block_cache"]:
+        return int(state["block_cache"][key])
 
     blk = rpc_call("eth_getBlockByNumber", [hex(block_number), False])
     ts = int(blk["timestamp"], 16)
-    with conn:
-        conn.execute(
-            "INSERT OR REPLACE INTO block_cache (block_number, timestamp) VALUES (?, ?)",
-            (block_number, ts),
-        )
+    state["block_cache"][key] = ts
     return ts
 
 
@@ -281,10 +208,6 @@ def fetch_transfers_from_indexer(
     end_block: int,
     api_key: str = "",
 ) -> List[Dict[str, Any]]:
-    """
-    Scarica tutti i trasferimenti ERC-20 del token per un wallet tramite API compatibile Etherscan
-    (Blockscout, Routescan o Etherscan V2) con paginazione automatica.
-    """
     normalized: List[Dict[str, Any]] = []
     tx_counter: Dict[str, int] = {}
     page = 1
@@ -307,7 +230,7 @@ def fetch_transfers_from_indexer(
 
         resp = requests.get(base_url, params=req_params, timeout=25)
         if resp.status_code != 200:
-            raise RuntimeError(f"HTTP {resp.status_code} da {base_url}")
+            raise RuntimeError("HTTP " + str(resp.status_code) + " da " + base_url)
 
         data = resp.json()
         status = str(data.get("status", ""))
@@ -318,10 +241,10 @@ def fetch_transfers_from_indexer(
             msg_lower = (message + " " + str(result)).lower()
             if "no transactions found" in msg_lower or "no token transfers found" in msg_lower:
                 return normalized
-            raise RuntimeError(f"Indexer error ({base_url}): {message} - {result}")
+            raise RuntimeError("Indexer error (" + base_url + "): " + message)
 
         if not isinstance(result, list):
-            raise RuntimeError(f"Risposta non valida da {base_url}: {data}")
+            raise RuntimeError("Risposta non valida da " + base_url)
 
         for item in result:
             txh = str(item.get("hash", "")).lower()
@@ -353,48 +276,12 @@ def fetch_transfers_from_indexer(
     return normalized
 
 
-def fetch_logs_range_rpc(
-    token_address: str,
-    from_block: int,
-    to_block: int,
-    topics: list,
-) -> List[dict]:
-    all_logs: List[dict] = []
-    current = from_block
-    chunk = int(PARAMS["LOG_CHUNK_SIZE"])
-
-    while current <= to_block:
-        end = min(current + chunk - 1, to_block)
-        filter_obj = {
-            "address": token_address.lower(),
-            "fromBlock": hex(current),
-            "toBlock": hex(end),
-            "topics": topics,
-        }
-        try:
-            logs = rpc_call("eth_getLogs", [filter_obj], retries=2)
-            if logs:
-                all_logs.extend(logs)
-            current = end + 1
-        except Exception as exc:
-            if chunk > 2000:
-                chunk = max(2000, chunk // 2)
-                logger.warning(f"Riduco chunk eth_getLogs a {chunk} blocchi ({exc})")
-            else:
-                raise
-    return all_logs
-
-
 def fetch_wallet_transfers(
     token_address: str,
     wallet_address: str,
     start_block: int,
     end_block: int,
 ) -> List[Dict[str, Any]]:
-    """
-    Recupera i trasferimenti WINR del wallet provando prima gli indexer storici (veloci, 1 chiamata)
-    e ricadendo su eth_getLogs solo se nessun indexer risponde.
-    """
     candidates: List[Tuple[str, str]] = []
     api_key = str(PARAMS.get("ETHERSCAN_API_KEY", "")).strip()
     if api_key:
@@ -403,73 +290,47 @@ def fetch_wallet_transfers(
     for url in PARAMS.get("INDEXER_APIS", []):
         candidates.append((url, ""))
 
+    last_err = None
     for idx_url, key in candidates:
         try:
             events = fetch_transfers_from_indexer(
                 idx_url, token_address, wallet_address, start_block, end_block, key
             )
-            logger.info(f"Scaricati {len(events)} movimenti tramite {idx_url}")
+            print("[OK] Scaricati " + str(len(events)) + " movimenti da " + idx_url)
             return events
         except Exception as exc:
-            logger.warning(f"Indexer {idx_url} non riuscito ({exc}), provo il successivo...")
+            last_err = exc
+            print("[WARN] Indexer " + idx_url + " fallito: " + str(exc))
 
-    # Fallback su RPC eth_getLogs
-    logger.info("Uso fallback RPC eth_getLogs...")
-    padded_w = pad_topic_address(wallet_address)
-    logs_in = fetch_logs_range_rpc(
-        token_address, start_block, end_block, [TRANSFER_TOPIC, None, padded_w]
-    )
-    logs_out = fetch_logs_range_rpc(
-        token_address, start_block, end_block, [TRANSFER_TOPIC, padded_w, None]
-    )
-
-    normalized: List[Dict[str, Any]] = []
-    for lg in logs_in + logs_out:
-        topics = lg.get("topics", [])
-        if len(topics) < 3:
-            continue
-        ts = parse_int(lg.get("blockTimestamp"), 0)
-        normalized.append(
-            {
-                "tx_hash": lg["transactionHash"].lower(),
-                "log_index": parse_int(lg["logIndex"]),
-                "block_number": parse_int(lg["blockNumber"]),
-                "timestamp": ts,
-                "from_addr": unpad_topic_address(topics[1]),
-                "to_addr": unpad_topic_address(topics[2]),
-                "raw_value": parse_int(lg.get("data", "0x0")),
-            }
-        )
-    return normalized
+    raise RuntimeError("Nessun indexer disponibile: " + str(last_err))
 
 
 def get_historical_price_usd(timestamp: int) -> float:
     ts_rounded = (timestamp // 60) * 60
-    coin_key = f"{PARAMS['DEFILLAMA_CHAIN_PREFIX']}:{PARAMS['TOKEN_ADDRESS']}"
-    url = f"https://coins.llama.fi/prices/historical/{ts_rounded}/{coin_key}"
+    coin_key = PARAMS["DEFILLAMA_CHAIN_PREFIX"] + ":" + PARAMS["TOKEN_ADDRESS"]
+    url = "https://coins.llama.fi/prices/historical/" + str(ts_rounded) + "/" + coin_key
     try:
         resp = requests.get(url, timeout=15)
         if resp.status_code == 200:
-            data = resp.json()
-            coins = data.get("coins", {})
+            coins = resp.json().get("coins", {})
             for k, v in coins.items():
                 if k.lower() == coin_key.lower() and "price" in v:
                     return float(v["price"])
     except Exception as exc:
-        logger.warning(f"Errore recupero prezzo storico DefiLlama per ts {timestamp}: {exc}")
+        print("[WARN] Prezzo storico DefiLlama non disponibile: " + str(exc))
     return 0.0
 
 
 def inspect_tx_swap_flows(tx_hash: str, wallet_addr: str) -> Tuple[float, float, int]:
     """
-    Analizza la ricevuta della transazione per capire se nello stesso tx
-    il wallet ha speso o incassato stablecoin o WETH/ETH (swap su DEX).
-    Ritorna: (stablecoin_usd_out, stablecoin_usd_in, eth_or_other_swap)
+    Analizza la ricevuta della transazione per rilevare flussi di stablecoin,
+    WETH/ETH o altri token ERC-20 scambiati su DEX.
     """
     w_addr = wallet_addr.lower()
+    token_winr = PARAMS["TOKEN_ADDRESS"].lower()
     stable_out = 0.0
     stable_in = 0.0
-    eth_swap = 0
+    other_token_swap = 0
 
     try:
         receipt = rpc_call("eth_getTransactionReceipt", [tx_hash], retries=2)
@@ -493,58 +354,38 @@ def inspect_tx_swap_flows(tx_hash: str, wallet_addr: str) -> Tuple[float, float,
                         stable_in += usd_amt
                 elif token_ctr == WETH_ARBITRUM:
                     if src == w_addr or dst == w_addr:
-                        eth_swap = 1
+                        other_token_swap = 1
+                elif token_ctr != token_winr and raw_val > 0:
+                    if src == w_addr or dst == w_addr:
+                        other_token_swap = 1
 
-        if stable_out == 0.0 and stable_in == 0.0 and eth_swap == 0:
+        if stable_out == 0.0 and stable_in == 0.0 and other_token_swap == 0:
             tx_obj = rpc_call("eth_getTransactionByHash", [tx_hash], retries=2)
             if tx_obj:
                 val_wei = int(tx_obj.get("value", "0x0"), 16)
                 if val_wei > 0:
-                    eth_swap = 1
+                    other_token_swap = 1
 
     except Exception as exc:
-        logger.warning(f"Impossibile ispezionare receipt {tx_hash}: {exc}")
+        print("[WARN] Receipt non ispezionabile per " + tx_hash + ": " + str(exc))
 
-    return stable_out, stable_in, eth_swap
+    return stable_out, stable_in, other_token_swap
 
 
-def get_market_data(force_refresh: bool = False) -> Dict[str, Any]:
-    """
-    Recupera prezzo attuale WINR (USD/EUR), variazione 24h e circulating supply
-    da CoinGecko con cache in SQLite e fallback su DefiLlama.
-    """
-    init_db()
-    conn = get_db_connection()
-
-    cached_row = conn.execute(
-        "SELECT value FROM system_state WHERE key = 'market_cache'"
-    ).fetchone()
-    cached_data = json.loads(cached_row["value"]) if cached_row else None
-
-    if cached_data and not force_refresh:
-        age = time.time() - cached_data.get("fetched_at", 0)
-        if age < 180:
-            conn.close()
-            return cached_data
-
+def get_market_data() -> Dict[str, Any]:
     price_usd = 0.0
     price_eur = 0.0
     change_24h = 0.0
     circulating_supply = float(PARAMS["FALLBACK_CIRCULATING_SUPPLY"])
-    source = "cache"
+    source = "Fallback"
 
-    if cached_data:
-        price_usd = cached_data.get("price_usd", 0.0)
-        price_eur = cached_data.get("price_eur", 0.0)
-        change_24h = cached_data.get("change_24h", 0.0)
-        circulating_supply = cached_data.get("circulating_supply", circulating_supply)
-
-    # 1. Tentativo primario su CoinGecko
+    # 1. CoinGecko
     try:
         cg_url = (
-            f"https://api.coingecko.com/api/v3/coins/{PARAMS['COINGECKO_COIN_ID']}"
-            "?localization=false&tickers=false&market_data=true"
-            "&community_data=false&developer_data=false&sparkline=false"
+            "https://api.coingecko.com/api/v3/coins/"
+            + PARAMS["COINGECKO_COIN_ID"]
+            + "?localization=false&tickers=false&market_data=true"
+            + "&community_data=false&developer_data=false&sparkline=false"
         )
         resp = requests.get(cg_url, timeout=15)
         if resp.status_code == 200:
@@ -561,191 +402,379 @@ def get_market_data(force_refresh: bool = False) -> Dict[str, Any]:
                     circulating_supply = float(c_sup)
                 source = "CoinGecko"
     except Exception as exc:
-        logger.warning(f"CoinGecko non disponibile: {exc}")
+        print("[WARN] CoinGecko non raggiungibile: " + str(exc))
 
-    # 2. Fallback prezzo live su DefiLlama se CoinGecko non ha risposto
+    # 2. DefiLlama fallback
     if source != "CoinGecko":
         try:
-            coin_key = f"{PARAMS['DEFILLAMA_CHAIN_PREFIX']}:{PARAMS['TOKEN_ADDRESS']}"
-            dl_url = f"https://coins.llama.fi/prices/current/{coin_key}"
-            resp = requests.get(dl_url, timeout=12)
+            coin_key = PARAMS["DEFILLAMA_CHAIN_PREFIX"] + ":" + PARAMS["TOKEN_ADDRESS"]
+            dl_url = "https://coins.llama.fi/prices/current/" + coin_key
+            resp = requests.get(dl_url, timeout=15)
             if resp.status_code == 200:
                 coins = resp.json().get("coins", {})
                 for k, v in coins.items():
                     if k.lower() == coin_key.lower() and "price" in v:
                         price_usd = float(v["price"])
-                        if price_eur == 0.0:
-                            price_eur = price_usd * 0.92
+                        price_eur = price_usd * 0.92
                         source = "DefiLlama"
         except Exception as exc:
-            logger.warning(f"DefiLlama live non disponibile: {exc}")
+            print("[WARN] DefiLlama non raggiungibile: " + str(exc))
 
-    result = {
+    return {
         "price_usd": price_usd,
         "price_eur": price_eur,
         "change_24h": change_24h,
         "circulating_supply": circulating_supply,
         "source": source,
-        "fetched_at": time.time(),
     }
 
-    if price_usd > 0:
-        with conn:
-            conn.execute(
-                "INSERT OR REPLACE INTO system_state (key, value) VALUES ('market_cache', ?)",
-                (json.dumps(result),),
+
+def build_dashboard_payload(
+    state: Dict[str, Any],
+    market: Dict[str, Any],
+    latest_block: int,
+) -> Dict[str, Any]:
+    active_wallets = state["wallets"]
+    active_set = set(active_wallets.keys())
+
+    # Ordina tutte le transazioni cronologicamente
+    all_txs = sorted(
+        state["transactions"].values(),
+        key=lambda x: (int(x["block_number"]), int(x["log_index"])),
+    )
+
+    staked_by_contract: Dict[str, float] = {}
+    external_eoa_recipients: Dict[str, float] = {}
+
+    total_bought_winr = 0.0
+    total_bought_usd = 0.0
+    total_sold_winr = 0.0
+    total_sold_usd = 0.0
+    total_rewards_winr = 0.0
+    total_external_in_winr = 0.0
+    total_external_out_winr = 0.0
+
+    avg_cost_usd = 0.0
+    tracked_inventory_for_cost = 0.0
+    realized_pnl_usd = 0.0
+
+    classified_txs: List[Dict[str, Any]] = []
+    running_cluster_winr = 0.0
+
+    for r in all_txs:
+        src = r["from_addr"].lower()
+        dst = r["to_addr"].lower()
+        src_in = src in active_set
+        dst_in = dst in active_set
+
+        if not src_in and not dst_in:
+            continue
+
+        amt = float(r["amount_winr"])
+        hist_p = float(r["price_usd"])
+        s_out = float(r["stablecoin_usd_out"])
+        s_in = float(r["stablecoin_usd_in"])
+        eth_swp = int(r["eth_or_other_swap"])
+        src_ctr = bool(r["from_is_contract"])
+        dst_ctr = bool(r["to_is_contract"])
+        ts = int(r["timestamp"])
+        dt_str = datetime.fromtimestamp(ts, tz=timezone.utc).strftime("%Y-%m-%d %H:%M")
+
+        op_type = "ALTRO"
+        usd_val = 0.0
+        exec_price = hist_p
+        delta_cluster = 0.0
+
+        # 1. Trasferimento interno tra wallet nel cluster
+        if src_in and dst_in:
+            op_type = "TRASFERIMENTO INTERNO"
+            usd_val = amt * hist_p
+            delta_cluster = 0.0
+
+        # 2. Entrata nel cluster
+        elif dst_in and not src_in:
+            if s_out > 0 or eth_swp == 1:
+                op_type = "ACQUISTO"
+                usd_val = s_out if s_out > 0 else (amt * hist_p)
+                exec_price = (usd_val / amt) if amt > 0 else hist_p
+                total_bought_winr += amt
+                total_bought_usd += usd_val
+
+                new_total_qty = tracked_inventory_for_cost + amt
+                if new_total_qty > 0:
+                    avg_cost_usd = (
+                        (tracked_inventory_for_cost * avg_cost_usd) + usd_val
+                    ) / new_total_qty
+                tracked_inventory_for_cost = new_total_qty
+                delta_cluster = amt
+
+            elif src_ctr:
+                prev_staked = staked_by_contract.get(src, 0.0)
+                if prev_staked > 0:
+                    if amt <= prev_staked * 1.001:
+                        op_type = "UNSTAKE"
+                        staked_by_contract[src] = max(0.0, prev_staked - amt)
+                        usd_val = amt * hist_p
+                        delta_cluster = 0.0
+                    else:
+                        op_type = "UNSTAKE + REWARD"
+                        reward_part = max(0.0, amt - prev_staked)
+                        staked_by_contract[src] = 0.0
+                        total_rewards_winr += reward_part
+                        tracked_inventory_for_cost += reward_part
+                        usd_val = amt * hist_p
+                        delta_cluster = reward_part
+                else:
+                    op_type = "REWARD STAKING"
+                    total_rewards_winr += amt
+                    tracked_inventory_for_cost += amt
+                    usd_val = amt * hist_p
+                    delta_cluster = amt
+            else:
+                op_type = "ENTRATA DA ESTERNO"
+                total_external_in_winr += amt
+                usd_val = amt * hist_p
+                tracked_inventory_for_cost += amt
+                delta_cluster = amt
+
+        # 3. Uscita dal cluster
+        elif src_in and not dst_in:
+            if s_in > 0 or eth_swp == 1:
+                op_type = "VENDITA"
+                usd_val = s_in if s_in > 0 else (amt * hist_p)
+                exec_price = (usd_val / amt) if amt > 0 else hist_p
+                total_sold_winr += amt
+                total_sold_usd += usd_val
+
+                if avg_cost_usd > 0:
+                    realized_pnl_usd += (exec_price - avg_cost_usd) * amt
+                tracked_inventory_for_cost = max(0.0, tracked_inventory_for_cost - amt)
+                delta_cluster = -amt
+
+            elif dst_ctr:
+                op_type = "STAKING IN"
+                staked_by_contract[dst] = staked_by_contract.get(dst, 0.0) + amt
+                usd_val = amt * hist_p
+                delta_cluster = 0.0
+            else:
+                op_type = "INVIO A ESTERNO"
+                total_external_out_winr += amt
+                usd_val = amt * hist_p
+                external_eoa_recipients[dst] = external_eoa_recipients.get(dst, 0.0) + amt
+                tracked_inventory_for_cost = max(0.0, tracked_inventory_for_cost - amt)
+                delta_cluster = -amt
+
+        running_cluster_winr = max(0.0, running_cluster_winr + delta_cluster)
+
+        src_label = active_wallets[src]["label"] if src in active_wallets else src
+        dst_label = active_wallets[dst]["label"] if dst in active_wallets else dst
+
+        classified_txs.append(
+            {
+                "date_utc": dt_str,
+                "timestamp": ts,
+                "type": op_type,
+                "amount_winr": amt,
+                "exec_price_usd": exec_price,
+                "usd_value": usd_val,
+                "from_label": src_label,
+                "to_label": dst_label,
+                "from_raw": src,
+                "to_raw": dst,
+                "cumulative_winr": running_cluster_winr,
+                "tx_hash": r["tx_hash"],
+            }
+        )
+
+    live_liquid_winr = sum(float(w["live_balance_winr"]) for w in active_wallets.values())
+    total_staked_winr = sum(staked_by_contract.values())
+    total_accumulated_winr = live_liquid_winr + total_staked_winr
+
+    price_usd = float(market.get("price_usd", 0.0))
+    price_eur = float(market.get("price_eur", 0.0))
+    circulating_supply = float(market.get("circulating_supply", PARAMS["FALLBACK_CIRCULATING_SUPPLY"]))
+
+    pmc_buy_usd = (total_bought_usd / total_bought_winr) if total_bought_winr > 0 else 0.0
+    effective_acquired = total_bought_winr + total_rewards_winr
+    pmc_diluted_usd = (total_bought_usd / effective_acquired) if effective_acquired > 0 else 0.0
+
+    net_capital_exposed = max(0.0, total_bought_usd - total_sold_usd)
+    pmc_breakeven_usd = (
+        (net_capital_exposed / total_accumulated_winr) if total_accumulated_winr > 0 else 0.0
+    )
+
+    current_value_usd = total_accumulated_winr * price_usd
+    current_value_eur = total_accumulated_winr * price_eur
+    cost_basis_remaining = total_accumulated_winr * (
+        pmc_diluted_usd if pmc_diluted_usd > 0 else pmc_buy_usd
+    )
+    unrealized_pnl_usd = current_value_usd - cost_basis_remaining
+    unrealized_pnl_pct = (
+        ((price_usd - pmc_buy_usd) / pmc_buy_usd) * 100.0 if pmc_buy_usd > 0 else 0.0
+    )
+    circulating_pct = (
+        (total_accumulated_winr / circulating_supply) * 100.0 if circulating_supply > 0 else 0.0
+    )
+
+    # Verifica saldi live anche per i wallet esterni candidati (top 10)
+    discovered_wallets = []
+    for cand_addr, sent_qty in sorted(
+        external_eoa_recipients.items(), key=lambda x: x[1], reverse=True
+    )[:15]:
+        try:
+            cand_bal = get_erc20_balance(
+                PARAMS["TOKEN_ADDRESS"], cand_addr, int(PARAMS["TOKEN_DECIMALS"])
             )
-    conn.close()
-    return result
+        except Exception:
+            cand_bal = 0.0
+        discovered_wallets.append(
+            {
+                "address": cand_addr,
+                "received_winr": sent_qty,
+                "live_balance_winr": cand_bal,
+            }
+        )
+
+    staking_contracts_list = [
+        {"contract": ctr, "staked_winr": qty, "usd_value": qty * price_usd}
+        for ctr, qty in staked_by_contract.items()
+        if qty > 0
+    ]
+
+    wallets_list = [
+        {
+            "address": w["address"],
+            "label": w["label"],
+            "live_balance_winr": float(w["live_balance_winr"]),
+            "usd_value": float(w["live_balance_winr"]) * price_usd,
+            "last_synced_block": int(w["last_synced_block"]),
+        }
+        for w in active_wallets.values()
+    ]
+
+    return {
+        "project_name": PARAMS["PROJECT_NAME"],
+        "token_address": PARAMS["TOKEN_ADDRESS"],
+        "token_symbol": PARAMS["TOKEN_SYMBOL"],
+        "sync_interval_hours": PARAMS["SYNC_INTERVAL_HOURS"],
+        "last_sync_utc": datetime.now(timezone.utc).isoformat(),
+        "latest_block": latest_block,
+        "market": market,
+        "metrics": {
+            "total_accumulated_winr": total_accumulated_winr,
+            "live_liquid_winr": live_liquid_winr,
+            "total_staked_winr": total_staked_winr,
+            "circulating_pct": circulating_pct,
+            "current_value_usd": current_value_usd,
+            "current_value_eur": current_value_eur,
+            "pmc_buy_usd": pmc_buy_usd,
+            "pmc_diluted_usd": pmc_diluted_usd,
+            "pmc_breakeven_usd": pmc_breakeven_usd,
+            "total_bought_winr": total_bought_winr,
+            "total_bought_usd": total_bought_usd,
+            "total_sold_winr": total_sold_winr,
+            "total_sold_usd": total_sold_usd,
+            "total_rewards_winr": total_rewards_winr,
+            "unrealized_pnl_usd": unrealized_pnl_usd,
+            "unrealized_pnl_pct": unrealized_pnl_pct,
+            "realized_pnl_usd": realized_pnl_usd,
+        },
+        "wallets": wallets_list,
+        "staking_contracts": staking_contracts_list,
+        "discovered_wallets": discovered_wallets,
+        "transactions": classified_txs,
+    }
 
 
-def is_sync_running() -> bool:
-    lock_file = open(PARAMS["LOCK_PATH"], "w")
-    try:
-        fcntl.flock(lock_file.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
-        fcntl.flock(lock_file.fileno(), fcntl.LOCK_UN)
-        lock_file.close()
-        return False
-    except IOError:
-        lock_file.close()
-        return True
+def main() -> None:
+    state = load_state()
+    latest_block = get_latest_block()
+    token_addr = PARAMS["TOKEN_ADDRESS"].lower()
+    decimals = int(PARAMS["TOKEN_DECIMALS"])
 
+    new_count = 0
 
-def run_sync(force: bool = True) -> Dict[str, Any]:
-    """
-    Esegue la sincronizzazione incrementale su Arbitrum per tutti i wallet attivi.
-    """
-    init_db()
-    lock_file = open(PARAMS["LOCK_PATH"], "w")
-    try:
-        fcntl.flock(lock_file.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
-    except IOError:
-        lock_file.close()
-        return {"status": "busy", "message": "Sincronizzazione gia in corso.", "new_txs": 0}
-
-    try:
-        conn = get_db_connection()
-        latest_block = get_latest_block()
-        token_addr = PARAMS["TOKEN_ADDRESS"].lower()
-        decimals = int(PARAMS["TOKEN_DECIMALS"])
-
-        wallets = conn.execute(
-            "SELECT address, label, last_synced_block FROM wallets WHERE is_active = 1"
-        ).fetchall()
-
-        total_new_events = 0
-
-        for w in wallets:
-            w_addr = w["address"].lower()
-            start_blk = int(w["last_synced_block"]) + 1
-            if start_blk <= latest_block:
-                logger.info(
-                    f"Scansione {w['label']} ({w_addr[:10]}...) blocchi {start_blk} -> {latest_block}"
-                )
-
-                raw_list = fetch_wallet_transfers(token_addr, w_addr, start_blk, latest_block)
-
-                # Deduplica per (tx_hash, log_index)
-                dedup_events: Dict[Tuple[str, int], Dict[str, Any]] = {}
-                for ev in raw_list:
-                    dedup_events[(ev["tx_hash"], ev["log_index"])] = ev
-
-                sorted_events = sorted(
-                    dedup_events.values(),
-                    key=lambda x: (x["block_number"], x["log_index"]),
-                )
-
-                for ev in sorted_events:
-                    txh = ev["tx_hash"]
-                    lidx = ev["log_index"]
-                    exists = conn.execute(
-                        "SELECT 1 FROM transactions WHERE tx_hash = ? AND log_index = ?",
-                        (txh, lidx),
-                    ).fetchone()
-                    if exists:
-                        continue
-
-                    blk_num = ev["block_number"]
-                    src = ev["from_addr"]
-                    dst = ev["to_addr"]
-                    amount_winr = ev["raw_value"] / (10 ** decimals)
-
-                    if amount_winr <= 0:
-                        continue
-
-                    ts = ev["timestamp"] if ev["timestamp"] > 0 else get_block_timestamp(conn, blk_num)
-
-                    src_is_ctr = 1 if is_contract_address(conn, src) else 0
-                    dst_is_ctr = 1 if is_contract_address(conn, dst) else 0
-
-                    # Ispeziona ricevuta per rilevare swap con stablecoin o WETH/ETH
-                    ref_wallet = dst if dst == w_addr else src
-                    s_out, s_in, eth_swp = inspect_tx_swap_flows(txh, ref_wallet)
-
-                    # Recupera prezzo storico al timestamp esatto del blocco
-                    hist_price = get_historical_price_usd(ts)
-                    if hist_price == 0.0:
-                        if s_out > 0:
-                            hist_price = s_out / amount_winr
-                        elif s_in > 0:
-                            hist_price = s_in / amount_winr
-
-                    with conn:
-                        conn.execute(
-                            """
-                            INSERT OR IGNORE INTO transactions (
-                                tx_hash, log_index, block_number, timestamp,
-                                from_addr, to_addr, from_is_contract, to_is_contract,
-                                amount_winr, price_usd, stablecoin_usd_out, stablecoin_usd_in,
-                                eth_or_other_swap
-                            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-                            """,
-                            (
-                                txh,
-                                lidx,
-                                blk_num,
-                                ts,
-                                src,
-                                dst,
-                                src_is_ctr,
-                                dst_is_ctr,
-                                amount_winr,
-                                hist_price,
-                                s_out,
-                                s_in,
-                                eth_swp,
-                            ),
-                        )
-                    total_new_events += 1
-                    time.sleep(0.06)
-
-            # Aggiorna saldo live on-chain e ultimo blocco sincronizzato per questo wallet
-            live_bal = get_erc20_balance(token_addr, w_addr, decimals)
-            with conn:
-                conn.execute(
-                    """
-                    UPDATE wallets
-                    SET last_synced_block = ?, live_balance_winr = ?
-                    WHERE address = ?
-                    """,
-                    (latest_block, live_bal, w_addr),
-                )
-
-        # Aggiorna dati di mercato e timestamp ultimo monitoraggio
-        get_market_data(force_refresh=True)
-        now_utc = datetime.now(timezone.utc).isoformat()
-        with conn:
-            conn.execute(
-                "INSERT OR REPLACE INTO system_state (key, value) VALUES ('last_sync_utc', ?)",
-                (now_utc,),
+    for w_addr, w_info in state["wallets"].items():
+        start_blk = int(w_info["last_synced_block"]) + 1
+        if start_blk <= latest_block:
+            print(
+                "[INFO] Scansione "
+                + w_info["label"]
+                + " ("
+                + w_addr[:10]
+                + "...) blocchi "
+                + str(start_blk)
+                + " -> "
+                + str(latest_block)
             )
-            conn.execute(
-                "INSERT OR REPLACE INTO system_state (key, value) VALUES ('latest_block', ?)",
-                (str(latest_block),),
-            )
+            events = fetch_wallet_transfers(token_addr, w_addr, start_blk, latest_block)
 
-        conn.close()
-        logger.info(f"Sincronizzazione completata. Nuovi eventi indicizzati: {total_new_events}")
-        return {
-            "status": "ok",
-            "message": f"
+            for ev in events:
+                tx_key = ev["tx_hash"] + ":" + str(ev["log_index"])
+                if tx_key in state["transactions"]:
+                    continue
+
+                amount_winr = ev["raw_value"] / (10 ** decimals)
+                if amount_winr <= 0:
+                    continue
+
+                blk_num = int(ev["block_number"])
+                ts = int(ev["timestamp"])
+                if ts <= 0:
+                    ts = get_block_timestamp(state, blk_num)
+
+                src = ev["from_addr"].lower()
+                dst = ev["to_addr"].lower()
+
+                src_is_ctr = is_contract_address(state, src)
+                dst_is_ctr = is_contract_address(state, dst)
+
+                ref_wallet = dst if dst == w_addr else src
+                s_out, s_in, eth_swp = inspect_tx_swap_flows(ev["tx_hash"], ref_wallet)
+
+                hist_price = get_historical_price_usd(ts)
+                if hist_price == 0.0:
+                    if s_out > 0:
+                        hist_price = s_out / amount_winr
+                    elif s_in > 0:
+                        hist_price = s_in / amount_winr
+
+                state["transactions"][tx_key] = {
+                    "tx_hash": ev["tx_hash"],
+                    "log_index": int(ev["log_index"]),
+                    "block_number": blk_num,
+                    "timestamp": ts,
+                    "from_addr": src,
+                    "to_addr": dst,
+                    "from_is_contract": src_is_ctr,
+                    "to_is_contract": dst_is_ctr,
+                    "amount_winr": amount_winr,
+                    "price_usd": hist_price,
+                    "stablecoin_usd_out": s_out,
+                    "stablecoin_usd_in": s_in,
+                    "eth_or_other_swap": eth_swp,
+                }
+                new_count += 1
+                time.sleep(0.06)
+
+        live_bal = get_erc20_balance(token_addr, w_addr, decimals)
+        w_info["live_balance_winr"] = live_bal
+        w_info["last_synced_block"] = latest_block
+
+    market = get_market_data()
+    dashboard_data = build_dashboard_payload(state, market, latest_block)
+
+    save_state(state)
+    os.makedirs(os.path.dirname(PARAMS["OUTPUT_JSON"]), exist_ok=True)
+    with open(PARAMS["OUTPUT_JSON"], "w", encoding="utf-8") as f:
+        json.dump(dashboard_data, f, indent=2)
+
+    print("[DONE] Sincronizzazione completata. Nuovi eventi indicizzati: " + str(new_count))
+
+
+if __name__ == "__main__":
+    try:
+        main()
+    except Exception as err:
+        print("[ERROR] " + str(err))
+        sys.exit(1)
