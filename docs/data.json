@@ -3,12 +3,12 @@
   "token_address": "0xD77B108d4f6cefaa0Cae9506A934e825BEccA46E",
   "token_symbol": "WINR",
   "sync_interval_hours": 24,
-  "last_sync_utc": "2026-12-30T13:17:45.978637+00:00",
-  "latest_block": 538059374,
+  "last_sync_utc": "2026-12-31T13:36:17.232342+00:00",
+  "latest_block": 538368478,
   "market": {
-    "price_usd": 0.0007558,
-    "price_eur": 0.0007131,
-    "change_24h": 8.35668,
+    "price_usd": 0.00077834,
+    "price_eur": 0.00073604,
+    "change_24h": 2.98392,
     "circulating_supply": 852358221.4217579,
     "source": "CoinGecko"
   },
@@ -17,8 +17,8 @@
     "live_liquid_winr": 0.0,
     "total_staked_winr": 21383124.145381276,
     "circulating_pct": 2.508701577338412,
-    "current_value_usd": 16161.365229079169,
-    "current_value_eur": 15248.305828071389,
+    "current_value_usd": 16643.34084731606,
+    "current_value_eur": 15738.834695966434,
     "pmc_buy_usd": 0.002810316041359612,
     "pmc_diluted_usd": 0.0016845189898456884,
     "pmc_breakeven_usd": 0.006804863918690104,
@@ -27,8 +27,8 @@
     "total_sold_winr": 1794300.3232866398,
     "total_sold_usd": 4370.697297798961,
     "total_rewards_winr": 35642861.65600847,
-    "unrealized_pnl_usd": -19858.913456043443,
-    "unrealized_pnl_pct": -73.10622759587035,
+    "unrealized_pnl_usd": -19376.937837806552,
+    "unrealized_pnl_pct": -72.3041825707459,
     "realized_pnl_usd": -780.5327398857335
   },
   "wallets": [
@@ -37,34 +37,34 @@
       "label": "Wallet Principale (Target)",
       "live_balance_winr": 0.0,
       "usd_value": 0.0,
-      "last_synced_block": 538059374
+      "last_synced_block": 538368478
     }
   ],
   "staking_contracts": [
     {
       "contract": "0x83bb6048d55ea0a84795a939531fdc1314c0d3e3",
       "staked_winr": 122014.40674750632,
-      "usd_value": 92.21848861976528
+      "usd_value": 94.96869334785407
     },
     {
       "contract": "0xc35aa1cec34e02a8acc3e5f79c22be364823094c",
       "staked_winr": 3669911.3282447904,
-      "usd_value": 2773.7189818874126
+      "usd_value": 2856.43878322605
     },
     {
       "contract": "0xe0614b12cacbf3bae77fef941ac94cc682b0bd1e",
       "staked_winr": 10000000.0,
-      "usd_value": 7558.000000000001
+      "usd_value": 7783.4
     },
     {
       "contract": "0x674f573bb201f2b21a5cadccab19e868c639cbce",
       "staked_winr": 7441198.410388978,
-      "usd_value": 5624.05775857199
+      "usd_value": 5791.782370742158
     },
     {
       "contract": "0x7a70cb77a12fa2dc3fa1bc1dcbca4c79db71a289",
       "staked_winr": 150000.0,
-      "usd_value": 113.37
+      "usd_value": 116.75099999999999
     }
   ],
   "discovered_wallets": [
